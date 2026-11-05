@@ -2,6 +2,7 @@
  * dropstats.c - drop statistics
  *
  * Copyright (c) 2013 Juniper Networks, Inc. All rights reserved.
+ * Copyright Contributors to the OpenSDN project
  */
 
 #include <stdio.h>
@@ -13,6 +14,8 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <getopt.h>
+#include <stdarg.h>
+#include <ctype.h>
 
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -28,6 +31,8 @@
 #include "ini_parser.h"
 #include "vr_packet.h"
 
+#include <json-c/json.h>
+
 static struct nl_client *cl;
 static int help_set, core_set, offload_set, log_set, clear_set, clear_drop_log_set, debug_set, sock_dir_set;
 static unsigned int core = (unsigned)-1;
@@ -37,6 +42,36 @@ static uint8_t pkt_drop_log_type  = VP_DROP_MAX;
 static uint8_t show_pkt_drop_type = VP_DROP_MAX;
 static uint8_t min_log = 0;
 static int vr_get_pkt_drop_log(struct nl_client *cl,int core,int stats_index);
+
+static int json_set = 0;
+static json_object *json_root = NULL;
+const char *table_name = "dropstats";
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+/* In the JSON output, the messages about a failure go to "Error" */
+static void
+json_add_error(const char *fmt, ...)
+{
+    char msg[256];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    json_object_object_add(json_root, "Error", json_object_new_string(msg));
+}
 
 static void pkt_drop_log_req_process(void *s_req) {
 
@@ -49,7 +84,7 @@ static void pkt_drop_log_req_process(void *s_req) {
 
     if (log_type_set)
     {
-        printf("\nDropstats log type set successfully %s\n\n",
+        if_printf(!json_set, "\nDropstats log type set successfully %s\n\n",
                     vr_pkt_droplog_rsn[pkt_drop_log_type]);
         return;
     }
@@ -59,8 +94,11 @@ static void pkt_drop_log_req_process(void *s_req) {
         ((stats->vdl_pkt_droplog_type > VP_DROP_INVALID) &&
          (stats->vdl_pkt_droplog_type < VP_DROP_MAX)))
     {
-        printf("Pkt drop type already set to %s \n",
+        if_printf(!json_set, "Pkt drop type already set to %s \n",
                 vr_pkt_droplog_rsn[stats->vdl_pkt_droplog_type]);
+        if (json_set)
+            json_add_error("Pkt drop type already set to %s",
+                    vr_pkt_droplog_rsn[stats->vdl_pkt_droplog_type]);
         return;
     }
 
@@ -71,7 +109,10 @@ static void pkt_drop_log_req_process(void *s_req) {
         if(stats->vdl_pkt_droplog_en == 1)
         {
             /* Print the drop stats log*/
-            vr_print_pkt_drop_log(stats, show_pkt_drop_type);
+            if (!json_set)
+                vr_print_pkt_drop_log(stats, show_pkt_drop_type);
+            else
+                vr_pkt_drop_log_json(stats, show_pkt_drop_type, json_root);
 
             /* Since sandesh message doesn't support passing data more than 4KB,
              * So the message request sent in serial manner.
@@ -137,19 +178,27 @@ static void pkt_drop_log_req_process(void *s_req) {
         }
         else
         {
-            printf("\n\nPkt drop stats log support is not enabled or misconfigured \
+            if_printf(!json_set, "\n\nPkt drop stats log support is not enabled or misconfigured \
                     in vrouter module parameters. Configured value is %d\n",
                     stats->vdl_pkt_droplog_en);
-            printf("You can enable by providing \"options vrouter \
+            if_printf(!json_set, "You can enable by providing \"options vrouter \
                     vr_pkt_droplog_buf_en=1\" in /etc/modprobe.d/vrouter.conf\n");
+            if (json_set)
+                json_add_error("Pkt drop stats log support is not enabled or "
+                        "misconfigured in vrouter module parameters. "
+                        "Configured value is %d", stats->vdl_pkt_droplog_en);
         }
     }
     else
     {
-        printf("\n\nPacket Drop Log sysctl is not enabled or misconfigured, \
+        if_printf(!json_set, "\n\nPacket Drop Log sysctl is not enabled or misconfigured, \
                 Configured value is %d\n",stats->vdl_pkt_droplog_sysctl_en);
-        printf("You can enable it by passing \"echo 1 > \
+        if_printf(!json_set, "You can enable it by passing \"echo 1 > \
                 /proc/sys/net/vrouter/pkt_drop_log_enable\"\n");
+        if (json_set)
+            json_add_error("Packet Drop Log sysctl is not enabled or "
+                    "misconfigured, Configured value is %d",
+                    stats->vdl_pkt_droplog_sysctl_en);
     }
     return;
 }
@@ -183,21 +232,24 @@ drop_stats_req_process(void *s_req)
 
     if(stats->h_op == SANDESH_OP_RESET)
     {
-        printf("\nDropstats counters cleared successfully on all cores \n\n");
+        if_printf(!json_set, "\nDropstats counters cleared successfully on all cores \n\n");
         return;
     }
 
     if (core == (unsigned)-2)
-        printf("Statistics for NIC offloads\n\n");
+        if_printf(!json_set, "Statistics for NIC offloads\n\n");
     else if (core != (unsigned)-1)
-        printf("Statistics for core %u\n\n", core);
+        if_printf(!json_set, "Statistics for core %u\n\n", core);
 
     if(debug_set) {
         vr_print_drop_dbg_stats(stats, core);
         return;
     }
 
-    vr_print_drop_stats(stats, core);
+    if (!json_set)
+        vr_print_drop_stats(stats, core);
+    else
+        json_object_object_add(json_root, table_name, vr_drop_stats_json(stats));
     return;
 }
 
@@ -307,6 +359,8 @@ enum opt_index {
     SHOW_LOG_TYPE_OPT_INDEX,
     CLEAR_DROP_LOG_OPT_INDEX,
     MIN_LOG_OPT_INDEX,
+    JSON_OPT_INDEX,
+    DUMP_OPT_INDEX,
     MAX_OPT_INDEX,
 };
 
@@ -322,6 +376,9 @@ static struct option long_options[] = {
     [SHOW_LOG_TYPE_OPT_INDEX]   =   {"show",       required_argument,  &log_type_show,  1},
     [CLEAR_DROP_LOG_OPT_INDEX]   =   {"clear-drop-log",   no_argument, &clear_drop_log_set, 1},
     [MIN_LOG_OPT_INDEX]         =   {"min-log",    required_argument,  &min_log_set,    1},
+    [JSON_OPT_INDEX]            =   {"json",       no_argument,        &json_set,       1},
+    /* --dump [<core number>] is --log with an optional core number (0) */
+    [DUMP_OPT_INDEX]            =   {"dump",       no_argument,        &log_set,        1},
     [MAX_OPT_INDEX]     =   {"NULL",    0,                  0,              0},
 };
 
@@ -340,6 +397,8 @@ Usage()
     printf("--log <core number> [--show <drop-type>]\t Show Packet drops log for a specified core.. \
 		Core number starts from 1...n. If core number specified as zero, \
 		it will log for all cores \n");
+    printf("--dump [<core number>]\t Same as --log, --dump without a core number is --dump 0\n");
+    printf("--json\t Formats the output as a JSON (only with no options, --log and --dump)\n");
     printf("--clear\t To clear stats counters on all cores\n");
     printf("--debug\t To Display Debug counters\n");
     printf("--drop-type <drop log type|help>\t Log specific Packet drops type. \
@@ -403,6 +462,20 @@ is_valid_num(char *opt_arg)
     return result_num;
 }
 
+/* Whether str is a non-negative integer (used to detect --dump's argument) */
+static bool
+is_number_str(const char *str)
+{
+    if (!str || !*str)
+        return false;
+
+    for (; *str; str++)
+        if (!isdigit((unsigned char)*str))
+            return false;
+
+    return true;
+}
+
 static void
 parse_long_opts(int opt_index, char *opt_arg)
 {
@@ -425,6 +498,7 @@ parse_long_opts(int opt_index, char *opt_arg)
     case CLEAR_OPT_INDEX:
     case CLEAR_DROP_LOG_OPT_INDEX:
     case DEBUG_OPT_INDEX:
+    case JSON_OPT_INDEX:
         break;
     case DROP_LOG_TYPE_OPT_INDEX:
         pkt_drop_log_type = parse_log_type(opt_arg);
@@ -454,13 +528,13 @@ int
 main(int argc, char *argv[])
 {
     char opt;
-    int ret, option_index, log_core = 0, i = 0;
+    int ret, option_index = -1, log_core = 0, i = 0;
 
     dropstats_fill_nl_callbacks();
 
     parse_ini_file();
 
-    while (((opt = getopt_long(argc, argv, "h:c:o:l:s:m:",
+    while (((opt = getopt_long(argc, argv, "h:c:o:l:s:m:j",
                         long_options, &option_index)) >= 0)) {
         switch (opt) {
         case 'c':
@@ -488,13 +562,40 @@ main(int argc, char *argv[])
             parse_long_opts(SOCK_DIR_OPT_INDEX, optarg);
             break;
 
+        case 'j':
+            json_set = 1;
+            break;
+
         case 0:
+            if (option_index == DUMP_OPT_INDEX) {
+                /* The core number is optional: the next word, if numeric */
+                core = 0;
+                if ((optind < argc) && is_number_str(argv[optind]))
+                    core = is_valid_num(argv[optind++]);
+                break;
+            }
             parse_long_opts(option_index, optarg);
             break;
 
         case 'h':
         default:
             Usage();
+        }
+    }
+
+    /*
+     * --json is valid for the overall statistics (no other options) and
+     * for the packet drop log (--log/--dump, with --show)
+     */
+    if (json_set && (help_set || core_set || offload_set || clear_set ||
+                clear_drop_log_set || debug_set || log_type_set || min_log_set))
+        Usage();
+
+    if (json_set) {
+        json_root = json_object_new_object();
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
         }
     }
 
@@ -525,7 +626,8 @@ main(int argc, char *argv[])
 
     if (log_set)
     {
-        log_core = is_valid_num(argv[2]);
+        /* The core number parsed for --log/--dump */
+        log_core = core;
 
         /* Register nl allback function for pkt drop log buffer*/
         pkt_drop_log_nlutils_callbacks();

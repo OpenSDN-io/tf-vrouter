@@ -18,6 +18,8 @@
 
 #include <net/if.h>
 
+#include <json-c/json.h>
+
 #include "vr_os.h"
 #include "vr_types.h"
 #include "vr_vrf_table.h"
@@ -28,11 +30,60 @@ static struct nl_client *cl;
 static bool dump_pending = false;
 static int dump_marker = -1;
 
-static int create_set, delete_set, dump_set, sock_dir_set;
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
+
+static int create_set, delete_set, dump_set, sock_dir_set, json_set = 0;
 static int get_set, hbsl_set, hbsr_set, vrf_set;
 static int help_set, cmd_set;
 static int vrf_op = -1;
 static int vrf_index = -1, vrf_flags, hbsl_idx, hbsr_idx;
+
+const char *column_names [] = {"Vrf", "Flags", "HBS-L", "HBS-R"};
+const char *table_name = "vrftable";
+
+#define if_printf(cond,...) \
+    if (cond) { \
+        printf(__VA_ARGS__); \
+    }
+
+static void
+add_row_to_json(vr_vrf_req *req)
+{
+    json_object *row = json_object_new_object();
+    json_object *flags = json_object_new_array();
+
+    if (req->vrf_flags & VRF_FLAG_VALID)
+        json_object_array_add(flags, json_object_new_string("V"));
+    if (req->vrf_flags & VRF_FLAG_HBF_L_VALID)
+        json_object_array_add(flags, json_object_new_string("Hl"));
+    if (req->vrf_flags & VRF_FLAG_HBF_R_VALID)
+        json_object_array_add(flags, json_object_new_string("Hr"));
+
+    json_object_object_add(row, column_names[0],
+                           json_object_new_int(req->vrf_idx));
+    json_object_object_add(row, column_names[1], flags);
+    json_object_object_add(row, column_names[2],
+                           (req->vrf_flags & VRF_FLAG_HBF_L_VALID) ?
+                           json_object_new_int(req->vrf_hbfl_vif_idx) : NULL);
+    json_object_object_add(row, column_names[3],
+                           (req->vrf_flags & VRF_FLAG_HBF_R_VALID) ?
+                           json_object_new_int(req->vrf_hbfr_vif_idx) : NULL);
+    if (get_set) {
+        json_object_object_add(json_root, table_name, row);
+    } else if (dump_set) {
+        json_object_array_add(json_rows, row);
+    }
+}
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
 
 static void
 vrf_req_process(void *s_req)
@@ -60,10 +111,14 @@ vrf_req_process(void *s_req)
         sprintf(vif_r_idx_str, "-");
     }
 
-    printf("%5d    %4s", req->vrf_idx, flags);
-    printf("    %7s    %4s", vif_l_idx_str, vif_r_idx_str);
+    if_printf(!json_set, "%5d    %4s", req->vrf_idx, flags);
+    if_printf(!json_set, "    %7s    %4s", vif_l_idx_str, vif_r_idx_str);
 
-    printf("\n");
+    if_printf(!json_set, "\n");
+
+    if (json_set) {
+        add_row_to_json(req);
+    }
 
     if (vrf_op == SANDESH_OP_DUMP)
         dump_marker = req->vrf_marker;
@@ -135,7 +190,9 @@ enum opt_vrf_index {
     DELETE_OPT_INDEX,
     DUMP_OPT_INDEX,
     GET_OPT_INDEX,
+    JSON_OPT_INDEX,
     HELP_OPT_INDEX,
+    HELP_ADVANCED_OPT_INDEX,
     HBSL_OPT_INDEX,
     HBSR_OPT_INDEX,
     SOCK_DIR_OPT_INDEX,
@@ -148,7 +205,9 @@ static struct option long_options[] = {
     [DELETE_OPT_INDEX]      =       {"delete",  required_argument,  &delete_set,    1},
     [DUMP_OPT_INDEX]        =       {"dump",    no_argument,        &dump_set,      1},
     [GET_OPT_INDEX]         =       {"get",     required_argument,  &get_set,       1},
+    [JSON_OPT_INDEX]        =       {"json",    no_argument,        &json_set,      1},
     [HELP_OPT_INDEX]        =       {"help",    no_argument,        &help_set,      1},
+    [HELP_ADVANCED_OPT_INDEX] =     {"help-advanced", no_argument, &cmd_set,     1},
     [HBSL_OPT_INDEX]        =       {"hbs-l",   required_argument,  &hbsl_set,      1},
     [HBSR_OPT_INDEX]        =       {"hbs-r",   required_argument,  &hbsr_set,      1},
     [SOCK_DIR_OPT_INDEX]    =       {"sock-dir", required_argument, &sock_dir_set,  1},
@@ -170,14 +229,17 @@ usage_internal()
 static void
 Usage(void)
 {
-    printf("Usage:  vrftable --dump\n");
-    printf("        vrftable --get <index>\n");
+    printf("Usage:  vrftable --dump [--json]\n");
+    printf("        vrftable --get <index> [--json]\n");
     printf("        vrftable --help\n");
+    printf("        vrftable --help-advanced\n");
     printf("\n");
     printf("--dump  Dumps the vrf table\n");
     printf("--get   Dumps the vrf entry corresponding to index <index>\n");
     printf("--sock-dir  <netlink sock dir>\n");
+    printf("--json  Formats the output as a JSON\n");
     printf("--help  Prints this help message\n");
+    printf("--help-advanced  Prints the options that modify the vrftable table\n");
 
     exit(1);
 }
@@ -190,6 +252,7 @@ parse_long_opts(int opt_index, char *opt_arg)
 
     switch (opt_index) {
     case COMMAND_OPT_INDEX:
+    case HELP_ADVANCED_OPT_INDEX:
         usage_internal();
         break;
 
@@ -216,6 +279,9 @@ parse_long_opts(int opt_index, char *opt_arg)
         vrf_index = strtoul(opt_arg, NULL, 0);
         if (errno)
             Usage();
+        break;
+
+    case JSON_OPT_INDEX:
         break;
 
     case HELP_OPT_INDEX:
@@ -272,7 +338,7 @@ int main(int argc, char *argv[])
 
     vrf_fill_nl_callbacks();
 
-    while ((opt = getopt_long(argc, argv, "bcdgl:r:v:s:",
+    while ((opt = getopt_long(argc, argv, "bcdgjl:r:v:s:",
                     long_options, &option_index)) >= 0) {
             switch (opt) {
             case 'c':
@@ -297,6 +363,10 @@ int main(int argc, char *argv[])
 
                 get_set = 1;
                 vrf_op = SANDESH_OP_GET;
+                break;
+
+            case 'j':
+                json_set = 1;
                 break;
 
             case 'b':
@@ -342,10 +412,26 @@ int main(int argc, char *argv[])
 
     if ((vrf_op == SANDESH_OP_DUMP) ||
             (vrf_op == SANDESH_OP_GET)) {
-        printf("VRF Table\n\n");
-        printf("Flags: V=Valid, Hl=HBS Left Valid, Hr=HBS Right Valid\n\n");
-        printf("   Vrf   Flags      HBS-L   HBS-R\n");
-        printf("------------------------------------------------\n");
+        if_printf(!json_set, "VRF Table\n\n");
+        if_printf(!json_set, "Flags: V=Valid, Hl=HBS Left Valid, Hr=HBS Right Valid\n\n");
+        if_printf(!json_set, "   %s   %s      %s   %s\n",
+                  column_names[0], column_names[1],
+                  column_names[2], column_names[3]);
+        if_printf(!json_set, "------------------------------------------------\n");
+    }
+
+    if (json_set) {
+
+        json_root = json_object_new_object();
+        if (dump_set) {
+            json_rows = json_object_new_array();
+            json_object_object_add(json_root, table_name, json_rows);
+        }
+
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
     }
 
     if (sock_dir_set) {

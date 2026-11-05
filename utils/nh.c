@@ -2,6 +2,7 @@
  * nh.c
  *
  * Copyright (c) 2013 Juniper Networks, Inc. All rights reserved.
+ * Copyright Contributors to the OpenSDN project
  */
 
 #include <stdio.h>
@@ -22,6 +23,8 @@
 #include <netinet/ether.h>
 #endif
 
+#include <json-c/json.h>
+
 #include "vr_types.h"
 #include "vr_nexthop.h"
 #include "vr_os.h"
@@ -40,6 +43,16 @@ static int comp_nh_ind = 0, lbl_ind = 0;
 
 static struct in_addr sip, dip;
 static struct nl_client *cl;
+
+static int json_set = 0;
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
+/* Array that receives the nexthops expanded by --get, NULL at top level */
+static json_object *json_nh_target = NULL;
+const char *table_name = "nh";
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
 
 static int
 vr_nh_op(struct nl_client *cl, int command, int type, uint32_t nh_id,
@@ -84,39 +97,148 @@ nh_type(uint32_t type)
     return NULL;
 }
 
+/*
+ * Name of one ECMP hash bit, and the separator that follows it in the
+ * text output. NULL for a bit that is not set.
+ */
+static const char *
+nh_ecmp_config_hash_name(uint8_t bit, const char **sep)
+{
+    *sep = ",";
+
+    switch (bit) {
+    case 0:
+        return NULL;
+    case NH_ECMP_CONFIG_HASH_PROTO:
+        return "Proto";
+    case NH_ECMP_CONFIG_HASH_SRC_IP:
+        return "SrcIP";
+    case NH_ECMP_CONFIG_HASH_SRC_PORT:
+        return "SrcPort";
+    case NH_ECMP_CONFIG_HASH_DST_IP:
+        return "DstIp";
+    case NH_ECMP_CONFIG_HASH_DST_PORT:
+        *sep = "";
+        return "DstPort";
+    default:
+        return "Invalid";
+    }
+}
+
 char *
 nh_ecmp_config_hash_str(uint8_t hash, char *ptr)
 {
     int i;
+    const char *name, *sep;
 
     strcpy(ptr,"");
     hash = hash & ((1 << NH_ECMP_CONFIG_HASH_BITS) - 1);
     for (i = 0; i < NH_ECMP_CONFIG_HASH_BITS; i++) {
-        switch (hash & (1 << i)) {
-        case 0:
-            break;
-        case NH_ECMP_CONFIG_HASH_PROTO:
-            strcat(ptr, "Proto,");
-            break;
-        case NH_ECMP_CONFIG_HASH_SRC_IP:
-            strcat(ptr, "SrcIP,");
-            break;
-        case NH_ECMP_CONFIG_HASH_SRC_PORT:
-            strcat(ptr, "SrcPort,");
-            break;
-        case NH_ECMP_CONFIG_HASH_DST_IP:
-            strcat(ptr, "DstIp,");
-            break;
-        case NH_ECMP_CONFIG_HASH_DST_PORT:
-            strcat(ptr, "DstPort");
-            break;
-        default:
-            strcat(ptr, "Invalid,");
-            break;
+        name = nh_ecmp_config_hash_name(hash & (1 << i), &sep);
+        if (name) {
+            strcat(ptr, name);
+            strcat(ptr, sep);
         }
     }
 
     return ptr;
+}
+
+/*
+ * Name of one nexthop flag bit of a nexthop of the given type, NULL if the
+ * bit is not set or not shown for this type. buf is used for the names
+ * that depend on other flags.
+ */
+static const char *
+nh_flag_name(uint32_t flag, uint32_t flags, uint8_t type, char *buf,
+        size_t size)
+{
+    switch (flag) {
+    case NH_FLAG_VALID:
+        return "Valid";
+
+    case NH_FLAG_POLICY_ENABLED:
+        return "Policy";
+
+    case NH_FLAG_RELAXED_POLICY:
+        return "Policy(R)";
+
+    case NH_FLAG_FLOW_LOOKUP:
+        return "Flow Lookup";
+
+    case NH_FLAG_TUNNEL_GRE:
+        if (type != NH_TUNNEL)
+            return NULL;
+        snprintf(buf, size, "%sMPLSoGRE",
+                (flags & NH_FLAG_TUNNEL_MPLS_O_MPLS) ? "MPLSo" : "");
+        return buf;
+
+    case NH_FLAG_TUNNEL_UDP_MPLS:
+        if (type != NH_TUNNEL)
+            return NULL;
+        snprintf(buf, size, "%sMPLSoUDP",
+                (flags & NH_FLAG_TUNNEL_MPLS_O_MPLS) ? "MPLSo" : "");
+        return buf;
+
+    case NH_FLAG_TUNNEL_UDP:
+        return (type == NH_TUNNEL) ? "Udp" : NULL;
+
+    case NH_FLAG_COMPOSITE_ECMP:
+        return (type == NH_COMPOSITE) ? "Ecmp" : NULL;
+
+    case NH_FLAG_COMPOSITE_FABRIC:
+        return (type == NH_COMPOSITE) ? "Fabric" : NULL;
+
+    case NH_FLAG_COMPOSITE_EVPN:
+        return (type == NH_COMPOSITE) ? "Evpn" : NULL;
+
+    case NH_FLAG_COMPOSITE_TOR:
+        return (type == NH_COMPOSITE) ? "Tor" : NULL;
+
+    case NH_FLAG_COMPOSITE_ENCAP:
+        return (type == NH_COMPOSITE) ? "Encap" : NULL;
+
+    case NH_FLAG_MCAST:
+        return "Multicast";
+
+    case NH_FLAG_ROUTE_LOOKUP:
+        return "RouteLookup";
+
+    case NH_FLAG_L3_VXLAN:
+        return "l3_vxlan";
+
+    case NH_FLAG_TUNNEL_VXLAN:
+        return "Vxlan";
+
+    case NH_FLAG_UNKNOWN_UC_FLOOD:
+        return "Unicast Flood";
+
+    case NH_FLAG_TUNNEL_SIP_COPY:
+        return "Copy SIP";
+
+    case NH_FLAG_TUNNEL_PBB:
+        return "Pbb";
+
+    case NH_FLAG_INDIRECT:
+        return "Indirect";
+
+    case NH_FLAG_ETREE_ROOT:
+        return "Etree Root";
+
+    case NH_FLAG_MAC_LEARN:
+        return "Mac Learn";
+
+    case NH_FLAG_L2_CONTROL_DATA:
+        return "Evpn Control Word";
+
+    case NH_FLAG_CRYPT_TRAFFIC:
+        return "Encrypt Traffic";
+
+    case NH_FLAG_TUNNEL_UNDERLAY_ECMP:
+        return "Underlay Ecmp";
+    }
+
+    return NULL;
 }
 
 char *
@@ -124,6 +246,8 @@ nh_flags(uint32_t flags, uint8_t type, char *ptr)
 {
     int i;
     uint32_t mask;
+    char name_buf[32];
+    const char *name;
 
     if (!flags) {
         strcpy(ptr, "None");
@@ -133,121 +257,11 @@ nh_flags(uint32_t flags, uint8_t type, char *ptr)
 
     strcpy(ptr,"");
     for (i = 0, mask = 1; (i < 32); i++, mask = mask << 1) {
-        switch(flags & mask) {
-        case NH_FLAG_VALID:
-            strcat(ptr, "Valid, ");
-            break;
-
-        case NH_FLAG_POLICY_ENABLED:
-            strcat(ptr, "Policy, ");
-            break;
-
-        case NH_FLAG_RELAXED_POLICY:
-            strcat(ptr, "Policy(R), ");
-            break;
-
-        case NH_FLAG_FLOW_LOOKUP:
-            strcat(ptr, "Flow Lookup, ");
-            break;
-
-        case NH_FLAG_TUNNEL_GRE:
-            if (type == NH_TUNNEL) {
-                if (flags & NH_FLAG_TUNNEL_MPLS_O_MPLS) {
-                    strcat(ptr, "MPLSo");
-                }
-                strcat(ptr, "MPLSoGRE, ");
-            }
-            break;
-
-        case NH_FLAG_TUNNEL_UDP_MPLS:
-            if (type == NH_TUNNEL) {
-                if (flags & NH_FLAG_TUNNEL_MPLS_O_MPLS) {
-                    strcat(ptr, "MPLSo");
-                }
-                strcat(ptr, "MPLSoUDP, ");
-            }
-            break;
-
-        case NH_FLAG_TUNNEL_UDP:
-            if (type == NH_TUNNEL)
-                strcat(ptr, "Udp, ");
-            break;
-
-        case NH_FLAG_COMPOSITE_ECMP:
-            if (type == NH_COMPOSITE)
-                strcat(ptr, "Ecmp, ");
-            break;
-
-        case NH_FLAG_COMPOSITE_FABRIC:
-            if (type == NH_COMPOSITE)
-                strcat(ptr, "Fabric, ");
-            break;
-
-        case NH_FLAG_COMPOSITE_EVPN:
-            if (type == NH_COMPOSITE)
-                strcat(ptr, "Evpn, ");
-            break;
-        case NH_FLAG_COMPOSITE_TOR:
-            if (type == NH_COMPOSITE)
-                strcat(ptr, "Tor, ");
-            break;
-
-        case NH_FLAG_COMPOSITE_ENCAP:
-            if (type == NH_COMPOSITE)
-                strcat(ptr, "Encap, ");
-            break;
-
-        case NH_FLAG_MCAST:
-            strcat(ptr, "Multicast, ");
-            break;
-
-        case NH_FLAG_ROUTE_LOOKUP:
-            strcat(ptr, "RouteLookup, ");
-            break;
-
-        case NH_FLAG_L3_VXLAN:
-            strcat(ptr, "l3_vxlan, ");
-            break;
-
-        case NH_FLAG_TUNNEL_VXLAN:
-            strcat(ptr, "Vxlan, ");
-            break;
-
-        case NH_FLAG_UNKNOWN_UC_FLOOD:
-            strcat(ptr, "Unicast Flood, ");
-            break;
-
-        case NH_FLAG_TUNNEL_SIP_COPY:
-            strcat(ptr, "Copy SIP, ");
-            break;
-
-        case NH_FLAG_TUNNEL_PBB:
-            strcat(ptr, "Pbb, ");
-            break;
-
-        case NH_FLAG_INDIRECT:
-            strcat(ptr, "Indirect, ");
-            break;
-
-        case NH_FLAG_ETREE_ROOT:
-            strcat(ptr, "Etree Root, ");
-            break;
-
-        case NH_FLAG_MAC_LEARN:
-            strcat(ptr, "Mac Learn, ");
-            break;
-
-        case NH_FLAG_L2_CONTROL_DATA:
-            strcat(ptr, "Evpn Control Word, ");
-            break;
-
-        case NH_FLAG_CRYPT_TRAFFIC:
-            strcat(ptr, "Encrypt Traffic, ");
-            break;
-
-        case NH_FLAG_TUNNEL_UNDERLAY_ECMP:
-            strcat(ptr, "Underlay Ecmp, ");
-            break;
+        name = nh_flag_name(flags & mask, flags, type, name_buf,
+                sizeof(name_buf));
+        if (name) {
+            strcat(ptr, name);
+            strcat(ptr, ", ");
         }
     }
 
@@ -257,8 +271,261 @@ nh_flags(uint32_t flags, uint8_t type, char *ptr)
 static void
 nh_print_newline_header(void)
 {
-    printf("\n%14c", ' ');
+    if_printf(!json_set, "\n%14c", ' ');
     return;
+}
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+static json_object *
+json_new_string_or_null(const char *str)
+{
+    return str ? json_object_new_string(str) : NULL;
+}
+
+/* Encap bytes as a list of hex strings, as they are printed */
+static json_object *
+nh_encap_data_json(const void *data, unsigned int len)
+{
+    unsigned int i;
+    char byte[4];
+    const unsigned char *bytes = (const unsigned char *)data;
+    json_object *json_data = json_object_new_array();
+
+    for (i = 0; i < len; i++) {
+        snprintf(byte, sizeof(byte), "%02x", bytes[i]);
+        json_object_array_add(json_data, json_object_new_string(byte));
+    }
+
+    return json_data;
+}
+
+/* "<nh>(<label>)" pair: the label is null when it is not present */
+static json_object *
+nh_label_pair_json(int nh, int label)
+{
+    json_object *json_pair = json_object_new_object();
+
+    json_object_object_add(json_pair, "NH", json_object_new_int(nh));
+    json_object_object_add(json_pair, "Label",
+            (label >= 0) ? json_object_new_int(label) : NULL);
+
+    return json_pair;
+}
+
+/* Puts a nexthop into the JSON output */
+static void
+nh_add_to_json(json_object *json_nh)
+{
+    if (json_nh_target) {
+        json_object_array_add(json_nh_target, json_nh);
+    } else if (command == SANDESH_OP_GET) {
+        json_object_object_add(json_root, table_name, json_nh);
+    } else if (command == SANDESH_OP_DUMP) {
+        json_object_array_add(json_rows, json_nh);
+    }
+}
+
+/*
+ * JSON counterpart of the printing part of nexthop_req_process(). Must not
+ * print anything.
+ */
+static json_object *
+nexthop_req_json(vr_nexthop_req *req)
+{
+    unsigned int i;
+    int label;
+    struct in_addr a;
+    uint32_t mask;
+    char name_buf[32], mac[32];
+    char in6_addr[INET6_ADDRSTRLEN];
+    const char *fam, *name, *sep;
+    json_object *json_nh, *json_arr, *json_encap;
+
+    if (req->nhr_family == AF_INET)
+        fam = "AF_INET";
+    else if (req->nhr_family == AF_INET6)
+        fam = "AF_INET6";
+    else if (req->nhr_family == AF_BRIDGE)
+        fam = "AF_BRIDGE";
+    else if (req->nhr_family == AF_UNSPEC)
+        fam = "AF_UNSPEC";
+    else
+        fam = "N/A";
+
+    json_nh = json_object_new_object();
+    json_object_object_add(json_nh, "Id", json_object_new_int(req->nhr_id));
+    json_object_object_add(json_nh, "Type",
+            json_object_new_string(nh_type(req->nhr_type)));
+    json_object_object_add(json_nh, "Fmly", json_object_new_string(fam));
+    json_object_object_add(json_nh, "Rid", json_object_new_int(req->nhr_rid));
+    json_object_object_add(json_nh, "Ref_cnt", json_object_new_int(req->nhr_ref_cnt));
+    json_object_object_add(json_nh, "Vrf", json_object_new_int(req->nhr_vrf));
+
+    /* "None" in the text output is an empty list here */
+    json_arr = json_object_new_array();
+    for (i = 0, mask = 1; i < 32; i++, mask = mask << 1) {
+        name = nh_flag_name(req->nhr_flags & mask, req->nhr_flags,
+                req->nhr_type, name_buf, sizeof(name_buf));
+        if (name)
+            json_object_array_add(json_arr, json_object_new_string(name));
+    }
+    json_object_object_add(json_nh, "Flags", json_arr);
+
+    if ((req->nhr_flags & NH_FLAG_INDIRECT) && (req->nhr_nh_list_size)) {
+        label = -1;
+        if (req->nhr_label_list_size)
+            label = req->nhr_label_list[0];
+        json_object_object_add(json_nh, "Direct NH(label)",
+                nh_label_pair_json(req->nhr_nh_list[0], label));
+    } else {
+        json_object_object_add(json_nh, "Direct NH(label)", NULL);
+    }
+
+    if (req->nhr_type == NH_RCV) {
+        json_object_object_add(json_nh, "Oif",
+                json_object_new_int(req->nhr_encap_oif_id[0]));
+    } else if (req->nhr_type == NH_ENCAP) {
+        snprintf(name_buf, sizeof(name_buf), "%04x", req->nhr_encap_family);
+        json_object_object_add(json_nh, "EncapFmly", json_object_new_string(name_buf));
+        json_object_object_add(json_nh, "Oif",
+                json_object_new_int(req->nhr_encap_oif_id[0]));
+        json_object_object_add(json_nh, "Len", json_object_new_int(req->nhr_encap_size));
+        json_object_object_add(json_nh, "Encap Data",
+                nh_encap_data_json(req->nhr_encap, req->nhr_encap_size));
+    } else if (req->nhr_type == NH_TUNNEL) {
+        if (!(req->nhr_flags & NH_FLAG_TUNNEL_PBB)) {
+            if (req->nhr_flags & NH_FLAG_TUNNEL_UNDERLAY_ECMP) {
+                /* One encap per underlay interface */
+                json_arr = json_object_new_array();
+                for (i = 0; i < req->nhr_encap_oif_id_size; i++) {
+                    json_encap = json_object_new_object();
+                    json_object_object_add(json_encap, "Oif",
+                            json_object_new_int(req->nhr_encap_oif_id[i]));
+                    json_object_object_add(json_encap, "EncapValid",
+                            json_object_new_int(req->nhr_encap_valid[i]));
+                    if (req->nhr_encap_valid[i]) {
+                        json_object_object_add(json_encap, "Len",
+                                json_object_new_int(req->nhr_encap_len));
+                        json_object_object_add(json_encap, "Data",
+                                nh_encap_data_json(
+                                    &req->nhr_encap[i * req->nhr_encap_len],
+                                    req->nhr_encap_len));
+                    } else {
+                        json_object_object_add(json_encap, "Len",
+                                json_object_new_int(0));
+                        json_object_object_add(json_encap, "Data", NULL);
+                    }
+                    json_object_array_add(json_arr, json_encap);
+                }
+                json_object_object_add(json_nh, "Encap", json_arr);
+            } else {
+                json_object_object_add(json_nh, "Oif",
+                        json_object_new_int(req->nhr_encap_oif_id[0]));
+                json_object_object_add(json_nh, "Len",
+                        json_object_new_int(req->nhr_encap_size));
+                json_object_object_add(json_nh, "Data",
+                        nh_encap_data_json(req->nhr_encap, req->nhr_encap_size));
+            }
+
+            if (req->nhr_family == AF_INET) {
+                a.s_addr = req->nhr_tun_sip;
+                json_object_object_add(json_nh, "Sip",
+                        json_object_new_string(inet_ntoa(a)));
+                a.s_addr = req->nhr_tun_dip;
+                json_object_object_add(json_nh, "Dip",
+                        json_object_new_string(inet_ntoa(a)));
+            } else if (req->nhr_family == AF_INET6) {
+                json_object_object_add(json_nh, "Sip",
+                        json_new_string_or_null(inet_ntop(AF_INET6,
+                                (struct in6_addr *)req->nhr_tun_sip6,
+                                in6_addr, sizeof(in6_addr))));
+                json_object_object_add(json_nh, "Dip",
+                        json_new_string_or_null(inet_ntop(AF_INET6,
+                                (struct in6_addr *)req->nhr_tun_dip6,
+                                in6_addr, sizeof(in6_addr))));
+            } else {
+                json_object_object_add(json_nh, "Sip", NULL);
+                json_object_object_add(json_nh, "Dip", NULL);
+            }
+        }
+
+        if (req->nhr_flags & NH_FLAG_TUNNEL_UDP) {
+            json_object_object_add(json_nh, "Sport",
+                    json_object_new_int(ntohs(req->nhr_tun_sport)));
+            json_object_object_add(json_nh, "Dport",
+                    json_object_new_int(ntohs(req->nhr_tun_dport)));
+        } else {
+            json_object_object_add(json_nh, "Sport", NULL);
+            json_object_object_add(json_nh, "Dport", NULL);
+        }
+
+        if (req->nhr_flags & NH_FLAG_L3_VXLAN) {
+            snprintf(mac, sizeof(mac), MAC_FORMAT,
+                    MAC_VALUE((uint8_t *)req->nhr_rw_dst_mac));
+            json_object_object_add(json_nh, "L3_Vxlan_Mac",
+                    json_object_new_string(mac));
+        } else {
+            json_object_object_add(json_nh, "L3_Vxlan_Mac", NULL);
+        }
+
+        if (req->nhr_flags & NH_FLAG_TUNNEL_PBB) {
+            label = -1;
+            if (req->nhr_label_list_size)
+                label = req->nhr_label_list[0];
+            snprintf(mac, sizeof(mac), MAC_FORMAT,
+                    MAC_VALUE((uint8_t *)req->nhr_pbb_mac));
+            json_object_object_add(json_nh, "Bmac", json_object_new_string(mac));
+            json_object_object_add(json_nh, "Label",
+                    (label >= 0) ? json_object_new_int(label) : NULL);
+        }
+
+        json_object_object_add(json_nh, "Transport Label",
+                (req->nhr_flags & NH_FLAG_TUNNEL_MPLS_O_MPLS) ?
+                json_object_new_int64(req->nhr_transport_label) : NULL);
+        json_object_object_add(json_nh, "CryptOif",
+                ((req->nhr_encap_crypt_oif_id != (int)-1) &&
+                 (req->nhr_encap_crypt_oif_id != 0)) ?
+                json_object_new_int(req->nhr_encap_crypt_oif_id) : NULL);
+    } else if (req->nhr_type == NH_COMPOSITE) {
+        /* Valid Hash Key Parameters */
+        json_arr = json_object_new_array();
+        if ((req->nhr_flags & NH_FLAG_COMPOSITE_ECMP) &&
+                req->nhr_ecmp_config_hash) {
+            for (i = 0; i < NH_ECMP_CONFIG_HASH_BITS; i++) {
+                name = nh_ecmp_config_hash_name(req->nhr_ecmp_config_hash &
+                        NH_ECMP_CONFIG_HASH_MASK & (1 << i), &sep);
+                if (name)
+                    json_object_array_add(json_arr, json_object_new_string(name));
+            }
+        }
+        json_object_object_add(json_nh, "Valid Hash Key Parameters", json_arr);
+
+        json_arr = json_object_new_array();
+        for (i = 0; i < req->nhr_nh_list_size; i++) {
+            json_object_array_add(json_arr,
+                    nh_label_pair_json(req->nhr_nh_list[i], req->nhr_label_list[i]));
+        }
+        json_object_object_add(json_nh, "Sub NH(label)", json_arr);
+
+        /*
+         * Components left out of "Sub NH(label)": the Forwarder lists at most
+         * VR_NEXTHOP_COMPONENT_DUMP_LIMIT components in a dump (--list), and
+         * all of them for --get
+         */
+        json_object_object_add(json_nh, "More Components",
+                json_object_new_int(req->nhr_nh_count - req->nhr_nh_list_size));
+    }
+    /* NH_VRF_TRANSLATE prints "Vrf" once more: it is already in the object */
+
+    return json_nh;
 }
 
 static void
@@ -266,6 +533,7 @@ nexthop_req_process(void *s_req)
 {
     unsigned int i, j, printed = 0;
     struct in_addr a;
+    json_object *json_nh = NULL, *json_saved_target = NULL;
     char flags_mem[500];
     char fam[100];
     char in6_dst[INET6_ADDRSTRLEN] = { 0 };
@@ -283,11 +551,11 @@ nexthop_req_process(void *s_req)
     else
         strcpy(fam, "N/A");
 
-    printf("Id:%-9d  Type:%-13s  Fmly:%8s  Rid:%d  Ref_cnt:%-10d Vrf:%d",
+    if_printf(!json_set, "Id:%-9d  Type:%-13s  Fmly:%8s  Rid:%d  Ref_cnt:%-10d Vrf:%d",
                 req->nhr_id, nh_type(req->nhr_type), fam,
                 req->nhr_rid, req->nhr_ref_cnt, req->nhr_vrf);
     nh_print_newline_header();
-    printf("Flags:%s",
+    if_printf(!json_set, "Flags:%s",
             nh_flags(req->nhr_flags, req->nhr_type, flags_mem));
 
     if ((req->nhr_flags & NH_FLAG_INDIRECT) && (req->nhr_nh_list_size)) {
@@ -295,43 +563,43 @@ nexthop_req_process(void *s_req)
         if (req->nhr_label_list_size)
             i = req->nhr_label_list[0];
         nh_print_newline_header();
-        printf("Direct NH(label): %d(%d)", req->nhr_nh_list[0], i);
+        if_printf(!json_set, "Direct NH(label): %d(%d)", req->nhr_nh_list[0], i);
     }
 
     if (req->nhr_type == NH_RCV) {
         nh_print_newline_header();
-        printf("Oif:%d", req->nhr_encap_oif_id[0]);
+        if_printf(!json_set, "Oif:%d", req->nhr_encap_oif_id[0]);
     } else if (req->nhr_type == NH_ENCAP) {
         nh_print_newline_header();
-        printf("EncapFmly:%04x Oif:%d Len:%d", req->nhr_encap_family,
+        if_printf(!json_set, "EncapFmly:%04x Oif:%d Len:%d", req->nhr_encap_family,
                 req->nhr_encap_oif_id[0], req->nhr_encap_size);
         nh_print_newline_header();
-        printf("Encap Data: ");
+        if_printf(!json_set, "Encap Data: ");
         for (i = 0; i< req->nhr_encap_size; i++) {
-            printf("%02x ", (unsigned char)req->nhr_encap[i]);
+            if_printf(!json_set, "%02x ", (unsigned char)req->nhr_encap[i]);
         }
     } else if (req->nhr_type == NH_TUNNEL) {
         nh_print_newline_header();
         if (!(req->nhr_flags & NH_FLAG_TUNNEL_PBB)) {
             if (req->nhr_flags & NH_FLAG_TUNNEL_UNDERLAY_ECMP) {
                 for (i = 0; i < req->nhr_encap_oif_id_size; i++) {
-                    printf("Oif:%d EncapValid:%d ",
+                    if_printf(!json_set, "Oif:%d EncapValid:%d ",
                             req->nhr_encap_oif_id[i], req->nhr_encap_valid[i]);
                     if (req->nhr_encap_valid[i]) {
-                        printf("Len:%d Data:", req->nhr_encap_len);
+                        if_printf(!json_set, "Len:%d Data:", req->nhr_encap_len);
                         for (j = 0; j < req->nhr_encap_len; j++) {
-                            printf("%02x ",
+                            if_printf(!json_set, "%02x ",
                         (unsigned char)req->nhr_encap[i*req->nhr_encap_len+j]);
                         }
                     } else
-                        printf("Len:0 Data:NULL");
+                        if_printf(!json_set, "Len:0 Data:NULL");
                     nh_print_newline_header();
                 }
             } else {
-                printf("Oif:%d Len:%d Data:",
+                if_printf(!json_set, "Oif:%d Len:%d Data:",
                         req->nhr_encap_oif_id[0], req->nhr_encap_size);
                 for (i = 0; i< req->nhr_encap_size; i++) {
-                    printf("%02x ", (unsigned char)req->nhr_encap[i]);
+                    if_printf(!json_set, "%02x ", (unsigned char)req->nhr_encap[i]);
                 }
                 nh_print_newline_header();
             }
@@ -339,14 +607,14 @@ nexthop_req_process(void *s_req)
         if (!(req->nhr_flags & NH_FLAG_TUNNEL_PBB)) {
             if (req->nhr_family == AF_INET) {
                 a.s_addr = req->nhr_tun_sip;
-                printf("Sip:%s", inet_ntoa(a));
+                if_printf(!json_set, "Sip:%s", inet_ntoa(a));
                 a.s_addr = req->nhr_tun_dip;
-                printf(" Dip:%s", inet_ntoa(a));
+                if_printf(!json_set, " Dip:%s", inet_ntoa(a));
             } else if (req->nhr_family == AF_INET6) {
-                printf("Sip: %s",
+                if_printf(!json_set, "Sip: %s",
                     inet_ntop(AF_INET6, (struct in6_addr *)req->nhr_tun_sip6,
                     in6_dst, sizeof(in6_dst)));
-                printf(" Dip: %s",
+                if_printf(!json_set, " Dip: %s",
                     inet_ntop(AF_INET6, (struct in6_addr *)req->nhr_tun_dip6,
                     in6_dst, sizeof(in6_dst)));
             }
@@ -354,56 +622,56 @@ nexthop_req_process(void *s_req)
 
         if (req->nhr_flags & NH_FLAG_TUNNEL_UDP) {
             nh_print_newline_header();
-            printf("Sport:%d Dport:%d\n", ntohs(req->nhr_tun_sport),
+            if_printf(!json_set, "Sport:%d Dport:%d\n", ntohs(req->nhr_tun_sport),
                                                   ntohs(req->nhr_tun_dport));
         }
 
         if (req->nhr_flags & NH_FLAG_L3_VXLAN)
-            printf(" L3_Vxlan_Mac: "MAC_FORMAT,
+            if_printf(!json_set, " L3_Vxlan_Mac: "MAC_FORMAT,
                     MAC_VALUE((uint8_t*)req->nhr_rw_dst_mac));
 
         if (req->nhr_flags & NH_FLAG_TUNNEL_PBB) {
             i = -1;
             if (req->nhr_label_list_size)
                 i = req->nhr_label_list[0];
-            printf("Bmac:"MAC_FORMAT " Label:%d",
+            if_printf(!json_set, "Bmac:"MAC_FORMAT " Label:%d",
                     MAC_VALUE((uint8_t *)req->nhr_pbb_mac), i);
         }
         if(req->nhr_flags & NH_FLAG_TUNNEL_MPLS_O_MPLS) {
-            printf(" Transport Label:%u", req->nhr_transport_label);
+            if_printf(!json_set, " Transport Label:%u", req->nhr_transport_label);
         }
         if (req->nhr_encap_crypt_oif_id != (int)-1 &&
             req->nhr_encap_crypt_oif_id != 0) {
             nh_print_newline_header();
-            printf("CryptOif:%d\n", req->nhr_encap_crypt_oif_id);
+            if_printf(!json_set, "CryptOif:%d\n", req->nhr_encap_crypt_oif_id);
         }
     } else if (req->nhr_type == NH_VRF_TRANSLATE) {
         nh_print_newline_header();
-        printf("Vrf:%d", req->nhr_vrf);
+        if_printf(!json_set, "Vrf:%d", req->nhr_vrf);
     } else if (req->nhr_type == NH_COMPOSITE) {
         if (req->nhr_flags & NH_FLAG_COMPOSITE_ECMP) {
             if (req->nhr_ecmp_config_hash) {
                 nh_print_newline_header();
                 nh_ecmp_config_hash_str(req->nhr_ecmp_config_hash, flags_mem);
-                printf("Valid Hash Key Parameters: %s", flags_mem);
+                if_printf(!json_set, "Valid Hash Key Parameters: %s", flags_mem);
             }
         }
         nh_print_newline_header();
-        printf("Sub NH(label):");
+        if_printf(!json_set, "Sub NH(label):");
         for (i = 0; i < req->nhr_nh_list_size; i++) {
             if (printed > 60) {
                 nh_print_newline_header();
-                printf("%14c", ' ');
+                if_printf(!json_set, "%14c", ' ');
                 printed = 0;
             }
-            printed += printf(" %d", req->nhr_nh_list[i]);
+            printed += if_printf(!json_set, " %d", req->nhr_nh_list[i]);
             if (req->nhr_label_list[i] >= 0)
-                printed += printf("(%d)", req->nhr_label_list[i]);
+                printed += if_printf(!json_set, "(%d)", req->nhr_label_list[i]);
         }
 
         if (req->nhr_nh_count &&
                 (req->nhr_nh_count - req->nhr_nh_list_size)) {
-            printf(" and %u more components...\n",
+            if_printf(!json_set, " and %u more components...\n",
                     req->nhr_nh_count - req->nhr_nh_list_size);
         }
     }
@@ -412,8 +680,21 @@ nexthop_req_process(void *s_req)
         dump_marker = req->nhr_id;
     }
 
-    printf("\n\n");
+    if_printf(!json_set, "\n\n");
+
+    if (json_set) {
+        json_nh = nexthop_req_json(req);
+        nh_add_to_json(json_nh);
+    }
+
     if (command == SANDESH_OP_GET) {
+        /* The nexthops expanded below go into this nexthop's JSON object */
+        if (json_set) {
+            json_saved_target = json_nh_target;
+            json_nh_target = json_object_new_array();
+            json_object_object_add(json_nh, "Expanded NHs", json_nh_target);
+        }
+
         if (req->nhr_type == NH_COMPOSITE) {
             for (i = 0; i < req->nhr_nh_list_size; i++) {
                 // Skip expanding sub-nh for -1 index
@@ -428,6 +709,9 @@ nexthop_req_process(void *s_req)
             vr_nh_op(cl, command, type, req->nhr_nh_list[0], if_id, vrf_id,
                          dst_mac, src_mac, sip, dip, flags);
         }
+
+        if (json_set)
+            json_nh_target = json_saved_target;
     }
 }
 
@@ -563,13 +847,17 @@ cmd_usage()
 void
 usage()
 {
-    printf("Usage: nh --list\n"
-           "       nh --get <nh_id>\n"
-           "       nh --help\n\n"
+    printf("Usage: nh --list|--dump [--json]\n"
+           "       nh --get <nh_id> [--json]\n"
+           "       nh --help\n"
+           "       nh --help-advanced\n\n"
            "--list Lists All Nexthops\n"
+           "--dump Same as --list\n"
            "--get  <nh_id> Displays nexthop corresponding to <nh_id>\n"
            "--sock-dir <netlink sock dir>\n"
-           "--help Displays this help message\n\n");
+           "--json Formats the output as a JSON\n"
+           "--help Displays this help message\n"
+           "--help-advanced Displays the options that modify nexthops\n\n");
 
     exit(-EINVAL);
 }
@@ -610,8 +898,11 @@ enum opt_index {
     ROOT_OPT_IND,
     ML_OPT_IND,
     HLP_OPT_IND,
+    HLP_ADV_OPT_IND,
     SOCK_DIR_OPT_IND,
     ECMP_OPT_IND,
+    JSON_OPT_IND,
+    DUMP_OPT_IND,
     MAX_OPT_IND
 };
 
@@ -667,8 +958,12 @@ static struct option long_options[] = {
     [ROOT_OPT_IND]      = {"root",  no_argument,        &opt[ROOT_OPT_IND],     1},
     [ML_OPT_IND]        = {"ml",    no_argument,        &opt[ML_OPT_IND],       1},
     [HLP_OPT_IND]       = {"help",  no_argument,        &opt[HLP_OPT_IND],      1},
+    [HLP_ADV_OPT_IND]   = {"help-advanced", no_argument, &opt[CMD_OPT_IND],  1},
     [SOCK_DIR_OPT_IND]  = {"sock-dir", required_argument, &opt[SOCK_DIR_OPT_IND], 1},
     [ECMP_OPT_IND]      = {"ecmp", no_argument,         &opt[ECMP_OPT_IND],     1},
+    [JSON_OPT_IND]      = {"json",  no_argument,        &opt[JSON_OPT_IND],     1},
+    /* --dump is an alias of --list: it sets the same option */
+    [DUMP_OPT_IND]      = {"dump",  no_argument,        &opt[LST_OPT_IND],      1},
     [MAX_OPT_IND]       = { NULL,   0,                  0,                      0}
 };
 
@@ -682,6 +977,7 @@ parse_long_opts(int ind, char *opt_arg)
     errno = 0;
     switch (ind) {
     case CMD_OPT_IND:
+    case HLP_ADV_OPT_IND:
         cmd_usage();
         break;
 
@@ -817,6 +1113,9 @@ validate_options(void)
         return;
     }
 
+    /* --json is valid only with --list/--dump and --get */
+    if (json_set && (command != SANDESH_OP_DUMP) && (command != SANDESH_OP_GET))
+        usage();
 
     switch (command) {
     case SANDESH_OP_ADD:
@@ -997,11 +1296,15 @@ main(int argc, char *argv[])
 
     nh_fill_nl_callbacks();
 
-    while ((opt = getopt_long(argc, argv, "",
+    while ((opt = getopt_long(argc, argv, "j",
                     long_options, &ind)) >= 0) {
         switch (opt) {
         case 0:
             parse_long_opts(ind, optarg);
+            break;
+
+        case 'j':
+            json_set = 1;
             break;
 
         default:
@@ -1012,7 +1315,22 @@ main(int argc, char *argv[])
     if (opt_set(SOCK_DIR_OPT_IND)) {
         set_platform_vtest();
     }
+    /* --json only changes the output: consume it before validation */
+    if (opt_set(JSON_OPT_IND))
+        json_set = 1;
     validate_options();
+
+    if (json_set) {
+        json_root = json_object_new_object();
+        if (command == SANDESH_OP_DUMP) {
+            json_rows = json_object_new_array();
+            json_object_object_add(json_root, table_name, json_rows);
+        }
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
+    }
 
     cl = vr_get_nl_client(VR_NETLINK_PROTO_DEFAULT);
     if (!cl) {

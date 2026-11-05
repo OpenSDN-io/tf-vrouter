@@ -2,6 +2,7 @@
  * flow.c -- flow handling utility
  *
  * Copyright (c) 2013 Juniper Networks, Inc. All rights reserved.
+ * Copyright Contributors to the OpenSDN project
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,8 @@
 #include <netinet/ether.h>
 #endif
 
+#include <json-c/json.h>
+
 #include "vr_types.h"
 #include "vr_qos.h"
 #include "vr_flow.h"
@@ -56,7 +59,7 @@
 static int mem_fd;
 
 static int dvrf_set, mir_set, show_evicted_set, sock_dir_set;
-static int help_set, match_set, get_set, force_evict_set;
+static int help_set, match_set, get_set, force_evict_set, json_set = 0;
 static unsigned short dvrf;
 static int list, flow_cmd, mirror = -1;
 static unsigned long flow_index;
@@ -140,6 +143,12 @@ static void flow_dump_nexthop(vr_nexthop_req *, vr_interface_req *,
 static vr_nexthop_req *flow_get_nexthop(int);
 static int flow_table_map(vr_flow_table_data *);
 static int flow_table_get(void);
+
+static json_object *json_root = NULL;
+const char *table_name = "flow";
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
 
 static void
 response_process(void *sresp)
@@ -429,14 +438,14 @@ flow_get_drop_reason(uint8_t drop_code)
 static void
 flow_dump_legend(void)
 {
-    printf("Action:F=Forward, D=Drop ");
-    printf("N=NAT(S=SNAT, D=DNAT, Ps=SPAT, Pd=DPAT, ");
-    printf("L=Link Local Port)\n");
+    if_printf(!json_set, "Action:F=Forward, D=Drop ");
+    if_printf(!json_set, "N=NAT(S=SNAT, D=DNAT, Ps=SPAT, Pd=DPAT, ");
+    if_printf(!json_set, "L=Link Local Port)\n");
 
-    printf(" Other:K(nh)=Key_Nexthop, S(nh)=RPF_Nexthop\n");
-    printf(" Flags:E=Evicted, Ec=Evict Candidate, N=New Flow, M=Modified Dm=Delete Marked\n");
-    printf("TCP(r=reverse):S=SYN, F=FIN, R=RST, C=HalfClose, E=Established, D=Dead\n");
-    printf("\n");
+    if_printf(!json_set, " Other:K(nh)=Key_Nexthop, S(nh)=RPF_Nexthop\n");
+    if_printf(!json_set, " Flags:E=Evicted, Ec=Evict Candidate, N=New Flow, M=Modified Dm=Delete Marked\n");
+    if_printf(!json_set, "TCP(r=reverse):S=SYN, F=FIN, R=RST, C=HalfClose, E=Established, D=Dead\n");
+    if_printf(!json_set, "\n");
 
     return;
 }
@@ -474,13 +483,285 @@ flow_match_source(struct vr_flow_entry *fe, uint8_t *addr, int32_t port)
     return false;
 }
 
+/*
+ * Helpers shared by the text and the JSON output
+ */
+
+#define FLOW_ARRAY_SIZE(a)      (sizeof(a) / sizeof((a)[0]))
+
+/*
+ * Flag designations: the short name is used by the flow list (-l), the long
+ * name by the flow entry (--get). ffd_in_list/ffd_in_get tell whether the
+ * text output of -l/--get shows the flag; the JSON output shows all flags.
+ */
+struct flow_flag_desc {
+    unsigned int ffd_flag;
+    const char *ffd_short;
+    const char *ffd_long;
+    bool ffd_in_list;
+    bool ffd_in_get;
+};
+
+/* Must stay in the ascending bit order, as they used to be printed */
+static const struct flow_flag_desc flow_nat_flags[] = {
+    {VR_FLOW_FLAG_SNAT,             "S",    "SourceNAT", true, true},
+    {VR_FLOW_FLAG_SPAT,             "Ps",   "SourcePortNAT", true, true},
+    {VR_FLOW_FLAG_DNAT,             "D",    "DestinationNAT", true, true},
+    {VR_FLOW_FLAG_DPAT,             "Pd",   "DestinationPortNAT", true, true},
+    {VR_FLOW_FLAG_LINK_LOCAL,       "L",    "LinkLocalNAT", true, true},
+};
+
+static const struct flow_flag_desc flow_entry_flags[] = {
+    {VR_FLOW_FLAG_EVICTED,          "E",    "EVICTED", true, true},
+    {VR_FLOW_FLAG_EVICT_CANDIDATE,  "Ec",   "EVICT CANDIDATE", true, true},
+    {VR_FLOW_FLAG_NEW_FLOW,         "N",    "NEW", true, true},
+    {VR_FLOW_FLAG_MODIFIED,         "M",    "MODIFIED", true, true},
+    {VR_FLOW_FLAG_DELETE_MARKED,    "Dm",   "DELETE MARKED", true, false},
+    {VR_FLOW_FLAG_MIRROR,           "Mi",   "MIRROR", false, true},
+};
+
+static const struct flow_flag_desc flow_tcp_flags[] = {
+    {VR_FLOW_TCP_SYN,               "S",    "SYN", true, true},
+    {VR_FLOW_TCP_SYN_R,             "Sr",   "SYN(REVERSE)", true, true},
+    {VR_FLOW_TCP_ESTABLISHED,       "E",    "ESTABLISHED", true, true},
+    {VR_FLOW_TCP_ESTABLISHED_R,     "Er",   "ESTABLISHED(REVERSE)", true, true},
+    {VR_FLOW_TCP_FIN,               "F",    "FIN", true, true},
+    {VR_FLOW_TCP_FIN_R,             "Fr",   "FIN(REVERSE)", true, true},
+    {VR_FLOW_TCP_RST,               "R",    "RESET", true, true},
+    {VR_FLOW_TCP_HALF_CLOSE,        "C",    "HALFCLOSED", true, true},
+    {VR_FLOW_TCP_DEAD,              "D",    "DEAD", true, true},
+};
+
+/* Flow actions: the short name is used by -l, the long one by --get */
+static const char *
+flow_action_name(uint8_t action, bool long_name)
+{
+    switch (action) {
+    case VR_FLOW_ACTION_HOLD:
+        return long_name ? "HOLD" : "H";
+    case VR_FLOW_ACTION_FORWARD:
+        return long_name ? "FORWARD" : "F";
+    case VR_FLOW_ACTION_DROP:
+        return long_name ? "DROP" : "D";
+    case VR_FLOW_ACTION_NAT:
+        return long_name ? "NAT" : "N";
+    default:
+        break;
+    }
+
+    return long_name ? "Unknown" : "U";
+}
+
+static const char *
+flow_flag_name(const struct flow_flag_desc *desc, bool long_name)
+{
+    return long_name ? desc->ffd_long : desc->ffd_short;
+}
+
+/* Whether the text output of --get (long_name) or -l shows the flag */
+static bool
+flow_flag_shown(const struct flow_flag_desc *desc, bool long_name)
+{
+    return long_name ? desc->ffd_in_get : desc->ffd_in_list;
+}
+
+/*
+ * Prints the names of the set flags, each one followed by sep.
+ * Returns the number of printed characters.
+ */
+static int
+flow_print_flags(const struct flow_flag_desc *desc, unsigned int count,
+        unsigned int flags, bool long_name, const char *sep)
+{
+    unsigned int i;
+    int printed = 0;
+    const char *name;
+
+    for (i = 0; i < count; i++) {
+        name = flow_flag_name(&desc[i], long_name);
+        if ((flags & desc[i].ffd_flag) && flow_flag_shown(&desc[i], long_name))
+            printed += if_printf(!json_set, "%s%s", name, sep);
+    }
+
+    return printed;
+}
+
+/* Concatenates the short names of the set flags into buf */
+static void
+flow_flags_string(const struct flow_flag_desc *desc, unsigned int count,
+        unsigned int flags, char *buf, size_t size)
+{
+    unsigned int i;
+    size_t len = 0, name_len;
+
+    memset(buf, 0, size);
+    for (i = 0; i < count; i++) {
+        if (!(flags & desc[i].ffd_flag) || !flow_flag_shown(&desc[i], false))
+            continue;
+
+        name_len = strlen(desc[i].ffd_short);
+        if (len + name_len >= size)
+            break;
+        memcpy(buf + len, desc[i].ffd_short, name_len);
+        len += name_len;
+    }
+
+    return;
+}
+
+/*
+ * Fills src and dst (INET6_ADDRSTRLEN bytes each) with the addresses of
+ * the flow key. Returns false for non IP flows, leaving them untouched.
+ */
+static bool
+flow_entry_addresses(struct vr_flow_entry *fe, char *src, char *dst)
+{
+    if ((fe->fe_type != VP_TYPE_IP) && (fe->fe_type != VP_TYPE_IP6))
+        return false;
+
+    inet_ntop(VR_FLOW_FAMILY(fe->fe_type), fe->fe_key.flow_ip,
+            src, INET6_ADDRSTRLEN);
+    inet_ntop(VR_FLOW_FAMILY(fe->fe_type),
+            &fe->fe_key.flow_ip[VR_IP_ADDR_SIZE(fe->fe_type)],
+            dst, INET6_ADDRSTRLEN);
+
+    return true;
+}
+
+/*
+ * Returns true if the active flow entry has to be listed according to
+ * --show-evicted and the --match criteria
+ */
+static bool
+flow_entry_is_listed(struct vr_flow_entry *fe)
+{
+    bool smatch, dmatch;
+
+    if ((fe->fe_flags & VR_FLOW_FLAG_EVICTED) &&
+            !show_evicted_set) {
+        return false;
+    }
+
+
+    if (match_vrf >= 0) {
+        if (fe->fe_vrf != match_vrf)
+            return false;
+    }
+
+    if (match_proto >= 0) {
+        if (fe->fe_key.flow_proto != match_proto)
+            return false;
+    }
+
+    if (match_family) {
+        if (match_family != VR_FLOW_FAMILY(fe->fe_type)) {
+            return false;
+        }
+
+        smatch = dmatch = false;
+        if (match_ip1_set) {
+            smatch = flow_match_source(fe, match_ip1, match_port1);
+            if (!smatch) {
+                dmatch = flow_match_dest(fe, match_ip1, match_port1);
+            }
+        }
+
+        if (match_ip2_set) {
+            if (smatch) {
+                dmatch = flow_match_dest(fe, match_ip2, match_port2);
+                if (!dmatch)
+                    return false;
+            } else if (dmatch) {
+                smatch = flow_match_source(fe, match_ip2, match_port2);
+                if (!smatch)
+                    return false;
+            } else {
+                smatch = flow_match_source(fe, match_ip2, match_port2);
+                if (!smatch) {
+                    dmatch = flow_match_dest(fe, match_ip2, match_port2);
+                }
+
+            }
+        }
+
+        if (!smatch && !dmatch)
+            return false;
+
+        if (match_ip1_set && match_ip2_set) {
+            if (!smatch || !dmatch) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/*
+ * JSON helpers
+ */
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+static json_object *
+json_new_string_or_null(const char *str)
+{
+    return str ? json_object_new_string(str) : NULL;
+}
+
+static json_object *
+json_new_addr_port(const char *addr, int port)
+{
+    json_object *json_ap = json_object_new_object();
+
+    json_object_object_add(json_ap, "Address", json_new_string_or_null(addr));
+    json_object_object_add(json_ap, "Port", json_object_new_int(port));
+
+    return json_ap;
+}
+
+static json_object *
+json_new_packets_bytes(uint64_t packets, uint64_t bytes)
+{
+    json_object *json_stats = json_object_new_object();
+
+    json_object_object_add(json_stats, "Packets", json_object_new_int64(packets));
+    json_object_object_add(json_stats, "Bytes", json_object_new_int64(bytes));
+
+    return json_stats;
+}
+
+/* JSON counterpart of flow_print_flags(): includes all the set flags */
+static json_object *
+flow_flags_json(const struct flow_flag_desc *desc, unsigned int count,
+        unsigned int flags, bool long_name)
+{
+    unsigned int i;
+    const char *name;
+    json_object *json_flags = json_object_new_array();
+
+    for (i = 0; i < count; i++) {
+        name = flow_flag_name(&desc[i], long_name);
+        if (flags & desc[i].ffd_flag)
+            json_object_array_add(json_flags, json_object_new_string(name));
+    }
+
+    return json_flags;
+}
+
 static void
 flow_print_spaces(void)
 {
     unsigned int i;
 
     for (i = 0; i < FLOW_GET_FIELD_LENGTH; i++)
-        printf("%c", ' ');
+        if_printf(!json_set, "%c", ' ');
     return;
 }
 
@@ -489,10 +770,10 @@ flow_print_field_name(const char *field)
 {
     unsigned int printed = 0, i;
 
-    printed = printf("%s:", field);
+    printed = if_printf(!json_set, "%s:", field);
     if (printed < FLOW_GET_FIELD_LENGTH) {
         for (i = printed; i < FLOW_GET_FIELD_LENGTH; i++)
-            printf(" ");
+            if_printf(!json_set, " ");
     }
 
     return;
@@ -501,10 +782,10 @@ flow_print_field_name(const char *field)
 static void
 flow_print_nh_header(vr_nexthop_req *nh)
 {
-    printf("NextHop(Index, VRF, Type): %u, %u, ",
+    if_printf(!json_set, "NextHop(Index, VRF, Type): %u, %u, ",
             nh->nhr_id, nh->nhr_vrf);
-    printf("%s", vr_nexthop_type_string(nh));
-    printf("\n");
+    if_printf(!json_set, "%s", vr_nexthop_type_string(nh));
+    if_printf(!json_set, "\n");
     return;
 }
 
@@ -514,14 +795,14 @@ flow_print_vif(vr_interface_req *vif, char *vif_name, bool ingress)
     if (vif) {
         flow_print_spaces();
         if (ingress)
-            printf("Ingress ");
+            if_printf(!json_set, "Ingress ");
         else
-            printf("Egress ");
-        printf("Interface(Index, VRF, OS): vif0/%u, %d, %s\n",
+            if_printf(!json_set, "Egress ");
+        if_printf(!json_set, "Interface(Index, VRF, OS): vif0/%u, %d, %s\n",
                 vif->vifr_idx, vif->vifr_vrf, vif_name);
 
         flow_print_spaces();
-        printf("Interface Statistics(Out, In, Errors): %" PRIu64 ", %" PRIu64 ", %" PRIu64 "\n",
+        if_printf(!json_set, "Interface Statistics(Out, In, Errors): %" PRIu64 ", %" PRIu64 ", %" PRIu64 "\n",
                 vif->vifr_opackets, vif->vifr_ipackets,
                 vif->vifr_ierrors + vif->vifr_oerrors);
     }
@@ -536,13 +817,13 @@ flow_dump_tunnel(vr_nexthop_req *nh, vr_interface_req *vif,
     if (nh) {
         flow_print_nh_header(nh);
         flow_print_spaces();
-        printf("Tunnel Source: ");
+        if_printf(!json_set, "Tunnel Source: ");
         if (nh->nhr_family == AF_INET) {
-            printf("%s\n",
+            if_printf(!json_set, "%s\n",
                     inet_ntop(nh->nhr_family, &nh->nhr_tun_dip,
                         addr_string, sizeof(addr_string)));
         } else if (nh->nhr_family == AF_INET6) {
-            printf("%s\n",
+            if_printf(!json_set, "%s\n",
                     inet_ntop(nh->nhr_family, nh->nhr_tun_dip6,
                         addr_string, sizeof(addr_string)));
         }
@@ -562,18 +843,18 @@ flow_dump_composite(vr_nexthop_req *nh, vr_interface_req *vif,
         flow_print_nh_header(nh);
         flow_print_spaces();
         if (nh->nhr_flags & NH_FLAG_COMPOSITE_ECMP) {
-            printf("ECMP\n");
+            if_printf(!json_set, "ECMP\n");
             flow_print_spaces();
             for (i = 0; i < nh->nhr_nh_list_size; i++) {
                 if (i >= FLOW_COMPONENT_NH_COUNT)
                     break;
 
-                printf("%d", nh->nhr_nh_list[i]);
+                if_printf(!json_set, "%d", nh->nhr_nh_list[i]);
                 if (ecmp_index == i)
-                    printf("*");
-                printf(", ");
+                    if_printf(!json_set, "*");
+                if_printf(!json_set, ", ");
             }
-            printf("\n");
+            if_printf(!json_set, "\n");
             flow_print_spaces();
             if (ecmp_index >= 0) {
                 nh = flow_get_nexthop(nh->nhr_nh_list[ecmp_index]);
@@ -635,36 +916,36 @@ static void
 flow_dump_mirror(vr_nexthop_req *req)
 {
     if (req->nhr_type == NH_TUNNEL) {
-        printf("NextHop %u\n", req->nhr_id);
+        if_printf(!json_set, "NextHop %u\n", req->nhr_id);
         flow_print_spaces();
-        printf("To Destination ");
+        if_printf(!json_set, "To Destination ");
         if (req->nhr_family == AF_INET) {
-            printf("%s ", inet_ntop(req->nhr_family, &req->nhr_tun_dip,
+            if_printf(!json_set, "%s ", inet_ntop(req->nhr_family, &req->nhr_tun_dip,
                         addr_string, sizeof(addr_string)));
         } else if (req->nhr_family == AF_INET6) {
-            printf("%s ", inet_ntop(req->nhr_family, req->nhr_tun_dip6,
+            if_printf(!json_set, "%s ", inet_ntop(req->nhr_family, req->nhr_tun_dip6,
                         addr_string, sizeof(addr_string)));
         }
 
         if (req->nhr_vrf < 0)
-            printf("in the same VRF (%d)\n", req->nhr_vrf);
+            if_printf(!json_set, "in the same VRF (%d)\n", req->nhr_vrf);
         else
-            printf("in VRF %d\n", req->nhr_vrf);
+            if_printf(!json_set, "in VRF %d\n", req->nhr_vrf);
         flow_print_spaces();
         if (req->nhr_flags & NH_FLAG_TUNNEL_SIP_COPY) {
-            printf("Tunnel Source IP from packet\n");
+            if_printf(!json_set, "Tunnel Source IP from packet\n");
         } else {
-            printf("Tunnel Source IP ");
+            if_printf(!json_set, "Tunnel Source IP ");
             if (req->nhr_family == AF_INET) {
-                printf("%s ", inet_ntop(req->nhr_family, &req->nhr_tun_sip,
+                if_printf(!json_set, "%s ", inet_ntop(req->nhr_family, &req->nhr_tun_sip,
                         addr_string, sizeof(addr_string)));
             } else if (req->nhr_family == AF_INET6) {
-                printf("%s ", inet_ntop(req->nhr_family, req->nhr_tun_sip6,
+                if_printf(!json_set, "%s ", inet_ntop(req->nhr_family, req->nhr_tun_sip6,
                             addr_string, sizeof(addr_string)));
             }
         }
     } else {
-        printf("NextHop %u of type %u", req->nhr_id, req->nhr_type);
+        if_printf(!json_set, "NextHop %u of type %u", req->nhr_id, req->nhr_type);
     }
 
     return;
@@ -692,144 +973,99 @@ flow_sum_drops_stats(vr_drop_stats_req *req)
 static void
 flow_dump_entry(struct vr_flow_entry *fe)
 {
-    unsigned int j;
     char in_src[INET6_ADDRSTRLEN], in_dest[INET6_ADDRSTRLEN];
     char in_rsrc[INET6_ADDRSTRLEN], in_rdest[INET6_ADDRSTRLEN];
     char in_rt[INET6_ADDRSTRLEN];
 
     struct vr_flow_entry *rfe;
 
-    system(CLEAN_SCREEN_CMD);
+    if (!json_set)
+        system(CLEAN_SCREEN_CMD);
     flow_print_field_name("Flow Index");
-    printf("%lu\n", flow_index);
+    if_printf(!json_set, "%lu\n", flow_index);
 
     flow_print_field_name("Flow Generation ID");
-    printf("%u\n", fe->fe_gen_id);
+    if_printf(!json_set, "%u\n", fe->fe_gen_id);
 
     flow_print_field_name("Reverse Flow Index");
     if ((fe->fe_flags & VR_RFLOW_VALID) && (fe->fe_rflow >= 0)) {
-        printf("%u", fe->fe_rflow);
+        if_printf(!json_set, "%u", fe->fe_rflow);
         rfe = flow_get(fe->fe_rflow);
-        if (rfe) {
-            if ((rfe->fe_type == VP_TYPE_IP) || (rfe->fe_type == VP_TYPE_IP6)) {
-                inet_ntop(VR_FLOW_FAMILY(rfe->fe_type), rfe->fe_key.flow_ip,
-                        in_rsrc, sizeof(in_rsrc));
-                inet_ntop(VR_FLOW_FAMILY(rfe->fe_type),
-                        &rfe->fe_key.flow_ip[VR_IP_ADDR_SIZE(rfe->fe_type)],
-                        in_rdest, sizeof(in_rdest));
-            }
-        }
+        if (rfe)
+            flow_entry_addresses(rfe, in_rsrc, in_rdest);
 
     } else {
-        printf("-1");
+        if_printf(!json_set, "-1");
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 
-    if ((fe->fe_type == VP_TYPE_IP) || (fe->fe_type == VP_TYPE_IP6)) {
-        inet_ntop(VR_FLOW_FAMILY(fe->fe_type), fe->fe_key.flow_ip,
-                in_src, sizeof(in_src));
-        inet_ntop(VR_FLOW_FAMILY(fe->fe_type),
-                &fe->fe_key.flow_ip[VR_IP_ADDR_SIZE(fe->fe_type)],
-                in_dest, sizeof(in_dest));
-    }
+    flow_entry_addresses(fe, in_src, in_dest);
 
 
     flow_print_field_name("VRF");
-    printf("%d\n", fe->fe_vrf);
+    if_printf(!json_set, "%d\n", fe->fe_vrf);
 
     flow_print_field_name("Destination VRF");
     if (fe->fe_flags & VR_FLOW_FLAG_VRFT) {
-        printf("%d", fe->fe_dvrf);
+        if_printf(!json_set, "%d", fe->fe_dvrf);
     } else {
-        printf("%d", fe->fe_vrf);
+        if_printf(!json_set, "%d", fe->fe_vrf);
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 
     flow_print_field_name("Flow Source");
-    printf("[%s]:%-5u\n", in_src, ntohs(fe->fe_key.flow_sport));
+    if_printf(!json_set, "[%s]:%-5u\n", in_src, ntohs(fe->fe_key.flow_sport));
 
     flow_print_field_name("Flow Destination");
-    printf("[%s]:%-5u\n", in_dest, ntohs(fe->fe_key.flow_dport));
+    if_printf(!json_set, "[%s]:%-5u\n", in_dest, ntohs(fe->fe_key.flow_dport));
 
     flow_print_field_name("Flow Protocol");
-    printf("%s\n", vr_proto_string(fe->fe_key.flow_proto));
+    if_printf(!json_set, "%s\n", vr_proto_string(fe->fe_key.flow_proto));
 
     if(fe->fe_underlay_ecmp_index >= 0) {
         flow_print_field_name("Flow Underlay ECMP Index");
-        printf("%d\n", fe->fe_underlay_ecmp_index);
+        if_printf(!json_set, "%d\n", fe->fe_underlay_ecmp_index);
     }
 
     flow_print_field_name("Flow Action");
-    switch (fe->fe_action) {
-    case VR_FLOW_ACTION_HOLD:
-        printf("HOLD");
-        break;
-
-    case VR_FLOW_ACTION_FORWARD:
-        printf("FORWARD");
-        break;
-
-    case VR_FLOW_ACTION_DROP:
-        printf("DROP:");
+    if_printf(!json_set, "%s", flow_action_name(fe->fe_action, true));
+    if (fe->fe_action == VR_FLOW_ACTION_DROP) {
+        if_printf(!json_set, ":");
         flow_print_spaces();
-        printf("%s", flow_get_drop_reason(fe->fe_drop_reason));
-        break;
-
-    case VR_FLOW_ACTION_NAT:
-        printf("NAT: ");
-        for (j = 0; j < (sizeof(fe->fe_flags) * 8); j++) {
-            switch ((1 << j) & fe->fe_flags) {
-            case VR_FLOW_FLAG_SNAT:
-                printf("SourceNAT, ");
-                break;
-            case VR_FLOW_FLAG_DNAT:
-                printf("DestinationNAT, ");
-                break;
-            case VR_FLOW_FLAG_SPAT:
-                printf("SourcePortNAT, ");
-                break;
-            case VR_FLOW_FLAG_DPAT:
-                printf("DestinationPortNAT, ");
-                break;
-            case VR_FLOW_FLAG_LINK_LOCAL:
-                printf("LinkLocalNAT, ");
-                break;
-            }
-        }
-        break;
-
-    default:
-        printf("Unknown");
-        break;
+        if_printf(!json_set, "%s", flow_get_drop_reason(fe->fe_drop_reason));
+    } else if (fe->fe_action == VR_FLOW_ACTION_NAT) {
+        if_printf(!json_set, ": ");
+        flow_print_flags(flow_nat_flags, FLOW_ARRAY_SIZE(flow_nat_flags),
+                fe->fe_flags, true, ", ");
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 
     if (fe->fe_action == VR_FLOW_ACTION_NAT) {
         flow_print_spaces();
-        printf("NAT(Source, Destination): ");
+        if_printf(!json_set, "NAT(Source, Destination): ");
         if (rfe) {
             if (fe->fe_flags & VR_FLOW_FLAG_SNAT)
-                printf("[%s]:", in_rdest);
+                if_printf(!json_set, "[%s]:", in_rdest);
             else
-                printf("[%s]:", in_src);
+                if_printf(!json_set, "[%s]:", in_src);
 
             if (fe->fe_flags & VR_FLOW_FLAG_SPAT)
-                printf("%d", ntohs(rfe->fe_key.flow_dport));
+                if_printf(!json_set, "%d", ntohs(rfe->fe_key.flow_dport));
             else
-                printf("%d", ntohs(fe->fe_key.flow_sport));
-            printf(", ");
+                if_printf(!json_set, "%d", ntohs(fe->fe_key.flow_sport));
+            if_printf(!json_set, ", ");
 
             if (fe->fe_flags & VR_FLOW_FLAG_DNAT)
-                printf("[%s]:", in_rsrc);
+                if_printf(!json_set, "[%s]:", in_rsrc);
             else
-                printf("[%s]:", in_dest);
+                if_printf(!json_set, "[%s]:", in_dest);
 
             if (fe->fe_flags & VR_FLOW_FLAG_DPAT)
-                printf("%d", ntohs(rfe->fe_key.flow_sport));
+                if_printf(!json_set, "%d", ntohs(rfe->fe_key.flow_sport));
             else
-                printf("%d", ntohs(fe->fe_key.flow_dport));
+                if_printf(!json_set, "%d", ntohs(fe->fe_key.flow_dport));
         }
-        printf("\n");
+        if_printf(!json_set, "\n");
     }
 
     if (src_nh) {
@@ -839,13 +1075,13 @@ flow_dump_entry(struct vr_flow_entry *fe)
 
     if (src_l3_rt) {
         flow_print_field_name("Source Information");
-        printf("VRF: %u\n", src_l3_rt->rtr_vrf_id);
+        if_printf(!json_set, "VRF: %u\n", src_l3_rt->rtr_vrf_id);
         address_mask(src_l3_rt->rtr_prefix, src_l3_rt->rtr_prefix_len,
                 src_l3_rt->rtr_family);
         flow_print_spaces();
-        printf("Layer 3 Route Information\n");
+        if_printf(!json_set, "Layer 3 Route Information\n");
         flow_print_spaces();
-        printf("Matching Route: %s/%-2d\n",
+        if_printf(!json_set, "Matching Route: %s/%-2d\n",
                 inet_ntop(src_l3_rt->rtr_family, src_l3_rt->rtr_prefix, in_rt,
                     sizeof(in_rt)), src_l3_rt->rtr_prefix_len);
         if (src_l3_nh) {
@@ -854,12 +1090,12 @@ flow_dump_entry(struct vr_flow_entry *fe)
         }
 
         if (src_l3_rt->rtr_mac) {
-            printf("\n");
+            if_printf(!json_set, "\n");
             flow_print_spaces();
-            printf("Layer 2 Route Information\n");
+            if_printf(!json_set, "Layer 2 Route Information\n");
             flow_print_spaces();
-            printf("SourceMAC: ");
-            printf("%s\n", ether_ntoa((struct ether_addr *)(src_l3_rt->rtr_mac)));
+            if_printf(!json_set, "SourceMAC: ");
+            if_printf(!json_set, "%s\n", ether_ntoa((struct ether_addr *)(src_l3_rt->rtr_mac)));
             if (src_l2_rt) {
                 flow_print_spaces();
                 flow_dump_nexthop(src_l2_nh, src_l2_vif, src_l2_vif_name, true);
@@ -870,13 +1106,13 @@ flow_dump_entry(struct vr_flow_entry *fe)
 
     if (dst_l3_rt) {
         flow_print_field_name("Destination Information");
-        printf("VRF: %u\n", dst_l3_rt->rtr_vrf_id);
+        if_printf(!json_set, "VRF: %u\n", dst_l3_rt->rtr_vrf_id);
         address_mask(dst_l3_rt->rtr_prefix, dst_l3_rt->rtr_prefix_len,
                 dst_l3_rt->rtr_family);
         flow_print_spaces();
-        printf("Layer 3 Route Information\n");
+        if_printf(!json_set, "Layer 3 Route Information\n");
         flow_print_spaces();
-        printf("Matching Route: %s/%-2d\n",
+        if_printf(!json_set, "Matching Route: %s/%-2d\n",
                 inet_ntop(dst_l3_rt->rtr_family, dst_l3_rt->rtr_prefix, in_rt,
                     sizeof(in_rt)), dst_l3_rt->rtr_prefix_len);
         if (dst_l3_nh) {
@@ -885,12 +1121,12 @@ flow_dump_entry(struct vr_flow_entry *fe)
         }
 
         if (dst_l3_rt->rtr_mac) {
-            printf("\n");
+            if_printf(!json_set, "\n");
             flow_print_spaces();
-            printf("Layer 2 Route Information\n");
+            if_printf(!json_set, "Layer 2 Route Information\n");
             flow_print_spaces();
-            printf("DestinationMAC: ");
-            printf("%s\n", ether_ntoa((struct ether_addr *)(dst_l3_rt->rtr_mac)));
+            if_printf(!json_set, "DestinationMAC: ");
+            if_printf(!json_set, "%s\n", ether_ntoa((struct ether_addr *)(dst_l3_rt->rtr_mac)));
             if (dst_l2_rt) {
                 flow_print_spaces();
                 flow_dump_nexthop(dst_l2_nh, dst_l2_vif, dst_l2_vif_name, false);
@@ -899,54 +1135,29 @@ flow_dump_entry(struct vr_flow_entry *fe)
 
     }
 
-    printf("\n");
+    if_printf(!json_set, "\n");
     flow_print_field_name("Flow Flags");
-    if (fe->fe_flags & VR_FLOW_FLAG_EVICTED)
-        printf("EVICTED ");
-    if (fe->fe_flags & VR_FLOW_FLAG_EVICT_CANDIDATE)
-        printf("EVICT CANDIDATE ");
-    if (fe->fe_flags & VR_FLOW_FLAG_NEW_FLOW)
-        printf("NEW ");
-    if (fe->fe_flags & VR_FLOW_FLAG_MODIFIED)
-        printf("MODIFIED ");
-    if (fe->fe_flags & VR_FLOW_FLAG_MIRROR)
-        printf("MIRROR ");
-    printf("\n");
+    flow_print_flags(flow_entry_flags, FLOW_ARRAY_SIZE(flow_entry_flags),
+            fe->fe_flags, true, " ");
+    if_printf(!json_set, "\n");
 
     if (fe->fe_key.flow_proto == VR_IP_PROTO_TCP) {
         flow_print_field_name("TCP FLAGS");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_SYN)
-            printf("SYN, ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_SYN_R)
-            printf("SYN(REVERSE), ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_ESTABLISHED)
-            printf("ESTABLISHED, ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_ESTABLISHED_R)
-            printf("ESTABLISHED(REVERSE), ");
-
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_FIN)
-            printf("FIN, ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_FIN_R)
-            printf("FIN(REVERSE), ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_RST)
-            printf("RESET, ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_HALF_CLOSE)
-            printf("HALFCLOSED, ");
-        if (fe->fe_tcp_flags & VR_FLOW_TCP_DEAD)
-            printf("DEAD, ");
-        printf("\n");
+        flow_print_flags(flow_tcp_flags, FLOW_ARRAY_SIZE(flow_tcp_flags),
+                fe->fe_tcp_flags, true, ", ");
+        if_printf(!json_set, "\n");
     }
 
     flow_print_field_name("UDP Source Port");
-    printf("%u\n", fe->fe_udp_src_port);
+    if_printf(!json_set, "%u\n", fe->fe_udp_src_port);
 
     if (fe->fe_flags & VR_FLOW_FLAG_MIRROR) {
-        printf("\n");
+        if_printf(!json_set, "\n");
         flow_print_field_name("Mirror Index");
         if (fe->fe_mirror_id < VR_MAX_MIRROR_INDICES)
-            printf("%d", fe->fe_mirror_id);
+            if_printf(!json_set, "%d", fe->fe_mirror_id);
         if (fe->fe_sec_mirror_id < VR_MAX_MIRROR_INDICES)
-            printf(", %d, ", fe->fe_sec_mirror_id);
+            if_printf(!json_set, ", %d, ", fe->fe_sec_mirror_id);
 
 
         if (mirror_nh) {
@@ -960,15 +1171,356 @@ flow_dump_entry(struct vr_flow_entry *fe)
         }
     }
 
-    printf("\n");
+    if_printf(!json_set, "\n");
     flow_print_field_name("Flow Statistics");
-    printf("%u/%u\n", fe->fe_stats.flow_packets, fe->fe_stats.flow_bytes);
+    if_printf(!json_set, "%u/%u\n", fe->fe_stats.flow_packets, fe->fe_stats.flow_bytes);
     flow_print_field_name("System Wide Packet Drops");
-    printf("%" PRIu64 "\n", vr_sum_drop_stats(global_ds));
+    if_printf(!json_set, "%" PRIu64 "\n", vr_sum_drop_stats(global_ds));
     flow_print_spaces();
-    printf("Reverse Path Failures: %" PRIu64 "\n", global_ds->vds_invalid_source);
+    if_printf(!json_set, "Reverse Path Failures: %" PRIu64 "\n", global_ds->vds_invalid_source);
     flow_print_spaces();
-    printf("Flow Block Drops: %" PRId64 "\n", flow_sum_drops_stats(global_ds));
+    if_printf(!json_set, "Flow Block Drops: %" PRId64 "\n", flow_sum_drops_stats(global_ds));
+
+    return;
+}
+
+/* Interface (Index, VRF, OS), as printed by flow_print_vif() */
+static json_object *
+flow_vif_json(vr_interface_req *vif, char *vif_name)
+{
+    char buf[32];
+    json_object *json_vif;
+
+    if (!vif)
+        return NULL;
+
+    json_vif = json_object_new_object();
+    snprintf(buf, sizeof(buf), "vif0/%u", vif->vifr_idx);
+    json_object_object_add(json_vif, "Index", json_object_new_string(buf));
+    json_object_object_add(json_vif, "VRF", json_object_new_int(vif->vifr_vrf));
+    json_object_object_add(json_vif, "OS", json_new_string_or_null(vif_name));
+
+    return json_vif;
+}
+
+/* Interface Statistics (Out, In, Errors), as printed by flow_print_vif() */
+static json_object *
+flow_vif_stats_json(vr_interface_req *vif)
+{
+    json_object *json_stats;
+
+    if (!vif)
+        return NULL;
+
+    json_stats = json_object_new_object();
+    json_object_object_add(json_stats, "Out",
+            json_object_new_int64(vif->vifr_opackets));
+    json_object_object_add(json_stats, "In",
+            json_object_new_int64(vif->vifr_ipackets));
+    json_object_object_add(json_stats, "Errors",
+            json_object_new_int64(vif->vifr_ierrors + vif->vifr_oerrors));
+
+    return json_stats;
+}
+
+/* JSON counterpart of flow_dump_nexthop() */
+static json_object *
+flow_nexthop_json(vr_nexthop_req *nh)
+{
+    unsigned int i;
+    char addr[INET6_ADDRSTRLEN];
+    json_object *json_nh, *json_ecmp;
+
+    if (!nh)
+        return NULL;
+
+    if ((nh->nhr_type != NH_ENCAP) && (nh->nhr_type != NH_RCV) &&
+            (nh->nhr_type != NH_COMPOSITE) && (nh->nhr_type != NH_TUNNEL))
+        return NULL;
+
+    json_nh = json_object_new_object();
+    json_object_object_add(json_nh, "Index", json_object_new_int(nh->nhr_id));
+    json_object_object_add(json_nh, "VRF", json_object_new_int(nh->nhr_vrf));
+    json_object_object_add(json_nh, "Type",
+            json_object_new_string(vr_nexthop_type_string(nh)));
+
+    switch (nh->nhr_type) {
+    case NH_ENCAP:
+    case NH_RCV:
+        break;
+
+    case NH_TUNNEL:
+        if (nh->nhr_family == AF_INET)
+            json_object_object_add(json_nh, "Tunnel Source",
+                    json_new_string_or_null(inet_ntop(nh->nhr_family,
+                            &nh->nhr_tun_dip, addr, sizeof(addr))));
+        else if (nh->nhr_family == AF_INET6)
+            json_object_object_add(json_nh, "Tunnel Source",
+                    json_new_string_or_null(inet_ntop(nh->nhr_family,
+                            nh->nhr_tun_dip6, addr, sizeof(addr))));
+        else
+            json_object_object_add(json_nh, "Tunnel Source", NULL);
+        break;
+
+    case NH_COMPOSITE:
+        if (nh->nhr_flags & NH_FLAG_COMPOSITE_ECMP) {
+            json_ecmp = json_object_new_array();
+            for (i = 0; i < nh->nhr_nh_list_size; i++) {
+                if (i >= FLOW_COMPONENT_NH_COUNT)
+                    break;
+                json_object_array_add(json_ecmp,
+                        json_object_new_int(nh->nhr_nh_list[i]));
+            }
+            json_object_object_add(json_nh, "ECMP", json_ecmp);
+            json_object_object_add(json_nh, "ECMP Index", (ecmp_index >= 0) ?
+                    json_object_new_int(ecmp_index) : NULL);
+            json_object_object_add(json_nh, "ECMP NextHop", (ecmp_index >= 0) ?
+                    flow_nexthop_json(flow_get_nexthop(nh->nhr_nh_list[ecmp_index])) :
+                    NULL);
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return json_nh;
+}
+
+/* JSON counterpart of flow_dump_mirror() */
+static json_object *
+flow_mirror_json(vr_nexthop_req *req)
+{
+    char addr[INET6_ADDRSTRLEN];
+    const char *dst = NULL, *src = NULL;
+    json_object *json_mirr;
+
+    if (!req)
+        return NULL;
+
+    json_mirr = json_object_new_object();
+    json_object_object_add(json_mirr, "NextHop", json_object_new_int(req->nhr_id));
+
+    if (req->nhr_type != NH_TUNNEL) {
+        json_object_object_add(json_mirr, "Type",
+                json_object_new_string(vr_nexthop_type_string(req)));
+        return json_mirr;
+    }
+
+    if (req->nhr_family == AF_INET)
+        dst = inet_ntop(req->nhr_family, &req->nhr_tun_dip, addr, sizeof(addr));
+    else if (req->nhr_family == AF_INET6)
+        dst = inet_ntop(req->nhr_family, req->nhr_tun_dip6, addr, sizeof(addr));
+    json_object_object_add(json_mirr, "To Destination", json_new_string_or_null(dst));
+    json_object_object_add(json_mirr, "VRF", json_object_new_int(req->nhr_vrf));
+
+    json_object_object_add(json_mirr, "Tunnel Source IP From Packet",
+            json_object_new_boolean(!!(req->nhr_flags & NH_FLAG_TUNNEL_SIP_COPY)));
+    if (!(req->nhr_flags & NH_FLAG_TUNNEL_SIP_COPY)) {
+        if (req->nhr_family == AF_INET)
+            src = inet_ntop(req->nhr_family, &req->nhr_tun_sip, addr, sizeof(addr));
+        else if (req->nhr_family == AF_INET6)
+            src = inet_ntop(req->nhr_family, req->nhr_tun_sip6, addr, sizeof(addr));
+    }
+    json_object_object_add(json_mirr, "Tunnel Source IP", json_new_string_or_null(src));
+
+    return json_mirr;
+}
+
+static json_object *
+flow_mirror_index_json(struct vr_flow_entry *fe)
+{
+    json_object *json_mirr_idx = json_object_new_array();
+
+    if (fe->fe_flags & VR_FLOW_FLAG_MIRROR) {
+        if (fe->fe_mirror_id < VR_MAX_MIRROR_INDICES)
+            json_object_array_add(json_mirr_idx,
+                    json_object_new_int(fe->fe_mirror_id));
+        if (fe->fe_sec_mirror_id < VR_MAX_MIRROR_INDICES)
+            json_object_array_add(json_mirr_idx,
+                    json_object_new_int(fe->fe_sec_mirror_id));
+    }
+
+    return json_mirr_idx;
+}
+
+/*
+ * JSON counterpart of flow_dump_nexthop(): adds the "NextHop",
+ * "Ingress/Egress Interface" and "Interface Statistics" sections to json_obj
+ */
+static void
+flow_nexthop_sections_json(json_object *json_obj, vr_nexthop_req *nh,
+        vr_interface_req *vif, char *vif_name, bool ingress)
+{
+    json_object_object_add(json_obj, "NextHop", flow_nexthop_json(nh));
+    json_object_object_add(json_obj,
+            ingress ? "Ingress Interface" : "Egress Interface",
+            flow_vif_json(vif, vif_name));
+    json_object_object_add(json_obj, "Interface Statistics",
+            flow_vif_stats_json(vif));
+}
+
+/* Source/Destination Information of flow_dump_entry() */
+static json_object *
+flow_route_info_json(vr_route_req *l3_rt, vr_nexthop_req *l3_nh,
+        vr_interface_req *l3_vif, char *l3_vif_name,
+        vr_route_req *l2_rt, vr_nexthop_req *l2_nh,
+        vr_interface_req *l2_vif, char *l2_vif_name,
+        const char *mac_key, bool ingress)
+{
+    char in_rt[INET6_ADDRSTRLEN], route[INET6_ADDRSTRLEN + 8];
+    const char *prefix;
+    json_object *json_info, *json_l3, *json_l2 = NULL;
+
+    if (!l3_rt)
+        return NULL;
+
+    json_info = json_object_new_object();
+    json_object_object_add(json_info, "VRF", json_object_new_int(l3_rt->rtr_vrf_id));
+
+    address_mask(l3_rt->rtr_prefix, l3_rt->rtr_prefix_len, l3_rt->rtr_family);
+    prefix = inet_ntop(l3_rt->rtr_family, l3_rt->rtr_prefix, in_rt, sizeof(in_rt));
+    snprintf(route, sizeof(route), "%s/%d", prefix ? prefix : "",
+            l3_rt->rtr_prefix_len);
+
+    json_l3 = json_object_new_object();
+    json_object_object_add(json_l3, "Matching Route", json_object_new_string(route));
+    flow_nexthop_sections_json(json_l3, l3_nh, l3_vif, l3_vif_name, ingress);
+    json_object_object_add(json_info, "Layer 3 Route Information", json_l3);
+
+    if (l3_rt->rtr_mac) {
+        json_l2 = json_object_new_object();
+        json_object_object_add(json_l2, mac_key,
+                json_object_new_string(ether_ntoa((struct ether_addr *)
+                        (l3_rt->rtr_mac))));
+        if (l2_rt)
+            flow_nexthop_sections_json(json_l2, l2_nh, l2_vif, l2_vif_name,
+                    ingress);
+        else
+            flow_nexthop_sections_json(json_l2, NULL, NULL, NULL, ingress);
+    }
+    json_object_object_add(json_info, "Layer 2 Route Information", json_l2);
+
+    return json_info;
+}
+
+/*
+ * JSON counterpart of flow_dump_entry(): builds the JSON object of the
+ * flow entry for --get. Must not print anything.
+ */
+static void
+flow_dump_entry_json(struct vr_flow_entry *fe)
+{
+    char in_src[INET6_ADDRSTRLEN], in_dest[INET6_ADDRSTRLEN];
+    char in_rsrc[INET6_ADDRSTRLEN] = {0}, in_rdest[INET6_ADDRSTRLEN] = {0};
+    bool is_ip;
+    struct vr_flow_entry *rfe = NULL;
+    json_object *json_fe, *json_nat, *json_obj;
+
+    json_fe = json_object_new_object();
+
+    json_object_object_add(json_fe, "Flow Index", json_object_new_int64(flow_index));
+    json_object_object_add(json_fe, "Flow Generation ID",
+            json_object_new_int(fe->fe_gen_id));
+
+    if ((fe->fe_flags & VR_RFLOW_VALID) && (fe->fe_rflow >= 0)) {
+        json_object_object_add(json_fe, "Reverse Flow Index",
+                json_object_new_int(fe->fe_rflow));
+        rfe = flow_get(fe->fe_rflow);
+        if (rfe)
+            flow_entry_addresses(rfe, in_rsrc, in_rdest);
+    } else {
+        json_object_object_add(json_fe, "Reverse Flow Index", json_object_new_int(-1));
+    }
+
+    is_ip = flow_entry_addresses(fe, in_src, in_dest);
+
+    json_object_object_add(json_fe, "VRF", json_object_new_int(fe->fe_vrf));
+    json_object_object_add(json_fe, "Destination VRF",
+            json_object_new_int((fe->fe_flags & VR_FLOW_FLAG_VRFT) ?
+                fe->fe_dvrf : fe->fe_vrf));
+
+    json_object_object_add(json_fe, "Flow Source", is_ip ?
+            json_new_addr_port(in_src, ntohs(fe->fe_key.flow_sport)) : NULL);
+    json_object_object_add(json_fe, "Flow Destination", is_ip ?
+            json_new_addr_port(in_dest, ntohs(fe->fe_key.flow_dport)) : NULL);
+    json_object_object_add(json_fe, "Flow Protocol",
+            json_new_string_or_null(vr_proto_string(fe->fe_key.flow_proto)));
+    json_object_object_add(json_fe, "Flow Underlay ECMP Index",
+            (fe->fe_underlay_ecmp_index >= 0) ?
+            json_object_new_int(fe->fe_underlay_ecmp_index) : NULL);
+
+    /* Flow Action, Drop Reason, NAT */
+    json_object_object_add(json_fe, "Flow Action",
+            json_object_new_string(flow_action_name(fe->fe_action, true)));
+    json_object_object_add(json_fe, "Drop Reason",
+            (fe->fe_action == VR_FLOW_ACTION_DROP) ?
+            json_new_string_or_null(flow_get_drop_reason(fe->fe_drop_reason)) : NULL);
+    json_object_object_add(json_fe, "NAT",
+            flow_flags_json(flow_nat_flags, FLOW_ARRAY_SIZE(flow_nat_flags),
+                (fe->fe_action == VR_FLOW_ACTION_NAT) ? fe->fe_flags : 0, true));
+
+    json_nat = NULL;
+    if ((fe->fe_action == VR_FLOW_ACTION_NAT) && rfe) {
+        json_nat = json_object_new_object();
+        json_object_object_add(json_nat, "Source", json_new_addr_port(
+                    (fe->fe_flags & VR_FLOW_FLAG_SNAT) ? in_rdest : in_src,
+                    (fe->fe_flags & VR_FLOW_FLAG_SPAT) ?
+                    ntohs(rfe->fe_key.flow_dport) : ntohs(fe->fe_key.flow_sport)));
+        json_object_object_add(json_nat, "Destination", json_new_addr_port(
+                    (fe->fe_flags & VR_FLOW_FLAG_DNAT) ? in_rsrc : in_dest,
+                    (fe->fe_flags & VR_FLOW_FLAG_DPAT) ?
+                    ntohs(rfe->fe_key.flow_sport) : ntohs(fe->fe_key.flow_dport)));
+    }
+    json_object_object_add(json_fe, "NAT(Source, Destination)", json_nat);
+
+    /* Source and destination information */
+    json_obj = NULL;
+    if (src_nh) {
+        json_obj = json_object_new_object();
+        flow_nexthop_sections_json(json_obj, src_nh, src_vif, src_vif_name,
+                true);
+    }
+    json_object_object_add(json_fe, "Expected Source", json_obj);
+    json_object_object_add(json_fe, "Source Information",
+            flow_route_info_json(src_l3_rt, src_l3_nh, src_l3_vif, src_l3_vif_name,
+                src_l2_rt, src_l2_nh, src_l2_vif, src_l2_vif_name,
+                "SourceMAC", true));
+    json_object_object_add(json_fe, "Destination Information",
+            flow_route_info_json(dst_l3_rt, dst_l3_nh, dst_l3_vif, dst_l3_vif_name,
+                dst_l2_rt, dst_l2_nh, dst_l2_vif, dst_l2_vif_name,
+                "DestinationMAC", false));
+
+    json_object_object_add(json_fe, "Flow Flags",
+            flow_flags_json(flow_entry_flags, FLOW_ARRAY_SIZE(flow_entry_flags),
+                fe->fe_flags, true));
+    json_object_object_add(json_fe, "TCP FLAGS",
+            flow_flags_json(flow_tcp_flags, FLOW_ARRAY_SIZE(flow_tcp_flags),
+                (fe->fe_key.flow_proto == VR_IP_PROTO_TCP) ? fe->fe_tcp_flags : 0,
+                true));
+
+    json_object_object_add(json_fe, "UDP Source Port",
+            json_object_new_int(fe->fe_udp_src_port));
+
+    /* Mirror */
+    json_object_object_add(json_fe, "Mirror Index", flow_mirror_index_json(fe));
+    json_object_object_add(json_fe, "Primary Mirror",
+            (fe->fe_flags & VR_FLOW_FLAG_MIRROR) ? flow_mirror_json(mirror_nh) : NULL);
+    json_object_object_add(json_fe, "Secondary Mirror",
+            (fe->fe_flags & VR_FLOW_FLAG_MIRROR) ? flow_mirror_json(mirror1_nh) : NULL);
+
+    /* Statistics */
+    json_object_object_add(json_fe, "Flow Statistics",
+            json_new_packets_bytes(fe->fe_stats.flow_packets,
+                fe->fe_stats.flow_bytes));
+    json_object_object_add(json_fe, "System Wide Packet Drops", global_ds ?
+            json_object_new_int64(vr_sum_drop_stats(global_ds)) : NULL);
+    json_object_object_add(json_fe, "Reverse Path Failures", global_ds ?
+            json_object_new_int64(global_ds->vds_invalid_source) : NULL);
+    json_object_object_add(json_fe, "Flow Block Drops", global_ds ?
+            json_object_new_int64(flow_sum_drops_stats(global_ds)) : NULL);
+
+    json_object_object_add(json_root, table_name, json_fe);
 
     return;
 }
@@ -1164,6 +1716,8 @@ flow_get_entry(struct vr_flow_entry *fe)
     global_ds = flow_get_dropstats();
     /* we are now ready to dump the flow entry */
     flow_dump_entry(fe);
+    if (json_set)
+        flow_dump_entry_json(fe);
     /* ...and finally cleanup the memory we allocated */
     flow_get_cleanup();
 
@@ -1174,7 +1728,7 @@ static inline int
 print_new_line_if_required(int printed, int max_print)
 {
     if (printed >= max_print) {
-        printf("\n");
+        if_printf(!json_set, "\n");
         return 0;
     }
 
@@ -1184,91 +1738,90 @@ print_new_line_if_required(int printed, int max_print)
 static void
 flow_dump_table(struct flow_table *ft)
 {
-    unsigned int i, j, k, fi, next_index, need_flag_print = 0, printed = 0;
+    unsigned int i, j, k, next_index, need_flag_print = 0, printed = 0;
     struct vr_flow_entry *fe, *ofe;
     char action, flag_string[sizeof(fe->fe_flags) * 8 + 32];
     unsigned int need_drop_reason = 0;
     const char *drop_reason = NULL;
     char in_src[INET6_ADDRSTRLEN], in_dest[INET6_ADDRSTRLEN];
     char addr[INET6_ADDRSTRLEN];
-    bool smatch, dmatch;
 
-    printf("Flow table(size %" PRIu64 ", entries %u)\n\n", ft->ft_span,
+    if_printf(!json_set, "Flow table(size %" PRIu64 ", entries %u)\n\n", ft->ft_span,
             ft->ft_num_entries);
-    printf("Entries: Created %" PRIu64 " Added %" PRIu64 " Deleted %" PRIu64 " Changed %" PRIu64 "Processed %" PRIu64 " Used Overflow entries %u\n",
+    if_printf(!json_set, "Entries: Created %" PRIu64 " Added %" PRIu64 " Deleted %" PRIu64 " Changed %" PRIu64 "Processed %" PRIu64 " Used Overflow entries %u\n",
             ft->ft_created, ft->ft_added, ft->ft_deleted, ft->ft_changed,
             ft->ft_processed, ft->ft_oflow_entries);
 
-    printf("(Created Flows/CPU: ");
+    if_printf(!json_set, "(Created Flows/CPU: ");
     for (i = 0; i < ft->ft_hold_stat_count; i++) {
-        printf("%u", ft->ft_hold_stat[i]);
+        if_printf(!json_set, "%u", ft->ft_hold_stat[i]);
         if (i != (ft->ft_hold_stat_count - 1))
-            printf(" ");
+            if_printf(!json_set, " ");
     }
-    printf(")(oflows %u)\n\n", ft->ft_hold_oflows);
+    if_printf(!json_set, ")(oflows %u)\n\n", ft->ft_hold_oflows);
 
     flow_dump_legend();
 
     if (match_family || (match_proto > 0) || (match_vrf > 0)) {
-        printf("Listing flows matching (");
+        if_printf(!json_set, "Listing flows matching (");
         if (match_ip1_set) {
             if (match_ip1) {
                 inet_ntop(match_family, match_ip1, addr, INET6_ADDRSTRLEN);
-                printed += printf("[%s]", addr);
+                printed += if_printf(!json_set, "[%s]", addr);
             } else {
-                printed += printf("[*]");
+                printed += if_printf(!json_set, "[*]");
             }
 
             if (match_port1 >= 0)
-                printed += printf(":%u", match_port1);
+                printed += if_printf(!json_set, ":%u", match_port1);
             else
-                printed += printf(":*");
+                printed += if_printf(!json_set, ":*");
         }
 
         if (match_ip2_set) {
             if (printed)
-                printf(", ");
+                if_printf(!json_set, ", ");
 
             if (match_ip2) {
                 inet_ntop(match_family, match_ip2, addr, INET6_ADDRSTRLEN);
-                printed += printf("[%s]", addr);
+                printed += if_printf(!json_set, "[%s]", addr);
             } else {
-                printed += printf("[*]");
+                printed += if_printf(!json_set, "[*]");
             }
 
             if (match_port2 >= 0)
-                printed += printf(":%u", match_port2);
+                printed += if_printf(!json_set, ":%u", match_port2);
             else
-                printed += printf(":*");
+                printed += if_printf(!json_set, ":*");
         }
 
         if (match_proto >= 0) {
             if (printed)
-                printf(", ");
-            printed += printf("Protocol %s", vr_proto_string(match_proto));
+                if_printf(!json_set, ", ");
+            printed += if_printf(!json_set, "Protocol %s", vr_proto_string(match_proto));
         }
 
         if (match_vrf >= 0) {
             if (printed)
-                printf(", ");
-            printf("VRF %d", match_vrf);
+                if_printf(!json_set, ", ");
+            if_printf(!json_set, "VRF %d", match_vrf);
         }
 
-        printf(")");
+        if_printf(!json_set, ")");
         printed = 0;
-        printf("\n\n");
+        if_printf(!json_set, "\n\n");
     }
 
-    printf("    Index            ");
+    if_printf(!json_set, "    Index            ");
     /* inter field gap */
-    printf("%4c", ' ');
+    if_printf(!json_set, "%4c", ' ');
     /* 40 byte address field - middled header */
-    printf("Source:Port/Destination:Port                  ");
+    if_printf(!json_set, "Source:Port/Destination:Port                  ");
     /* inter field gap */
-    printf("%4c", ' ');
-    printf("Proto(V)\n");
-    printf("-----------------------------------------------------------------");
-    printf("------------------\n");
+    if_printf(!json_set, "%4c", ' ');
+    if_printf(!json_set, "Proto(V)\n");
+    if_printf(!json_set, "-----------------------------------------------------------------");
+    if_printf(!json_set, "------------------\n");
     for (i = 0; i < ft->ft_num_entries; i++) {
         memset(flag_string, 0, sizeof(flag_string));
         need_flag_print = 0;
@@ -1276,239 +1829,118 @@ flow_dump_table(struct flow_table *ft)
         fe = (struct vr_flow_entry *)((char *)ft->ft_entries + (i * sizeof(*fe)));
         if (fe->fe_flags & VR_FLOW_FLAG_ACTIVE) {
 
-            if ((fe->fe_flags & VR_FLOW_FLAG_EVICTED) &&
-                    !show_evicted_set) {
+            if (!flow_entry_is_listed(fe))
                 continue;
-            }
 
 
-            if (match_vrf >= 0) {
-                if (fe->fe_vrf != match_vrf)
-                    continue;
-            }
+            flow_entry_addresses(fe, in_src, in_dest);
 
-            if (match_proto >= 0) {
-                if (fe->fe_key.flow_proto != match_proto)
-                    continue;
-            }
-
-            if (match_family) {
-                if (match_family != VR_FLOW_FAMILY(fe->fe_type)) {
-                    continue;
-                }
-
-                smatch = dmatch = false;
-                if (match_ip1_set) {
-                    smatch = flow_match_source(fe, match_ip1, match_port1);
-                    if (!smatch) {
-                        dmatch = flow_match_dest(fe, match_ip1, match_port1);
-                    }
-                }
-
-                if (match_ip2_set) {
-                    if (smatch) {
-                        dmatch = flow_match_dest(fe, match_ip2, match_port2);
-                        if (!dmatch)
-                            continue;
-                    } else if (dmatch) {
-                        smatch = flow_match_source(fe, match_ip2, match_port2);
-                        if (!smatch)
-                            continue;
-                    } else {
-                        smatch = flow_match_source(fe, match_ip2, match_port2);
-                        if (!smatch) {
-                            dmatch = flow_match_dest(fe, match_ip2, match_port2);
-                        }
-
-                    }
-                }
-
-                if (!smatch && !dmatch)
-                    continue;
-
-                if (match_ip1_set && match_ip2_set) {
-                    if (!smatch || !dmatch) {
-                        continue;
-                    }
-                }
-            }
-
-
-            if ((fe->fe_type == VP_TYPE_IP) || (fe->fe_type == VP_TYPE_IP6)) {
-                inet_ntop(VR_FLOW_FAMILY(fe->fe_type), fe->fe_key.flow_ip,
-                            in_src, sizeof(in_src));
-                inet_ntop(VR_FLOW_FAMILY(fe->fe_type),
-                      &fe->fe_key.flow_ip[VR_IP_ADDR_SIZE(fe->fe_type)],
-                      in_dest, sizeof(in_dest));
-            }
-
-            printf("%9d", i);
+            if_printf(!json_set, "%9d", i);
             if (fe->fe_rflow >= 0)
-                printf("<=>%-9d", fe->fe_rflow);
+                if_printf(!json_set, "<=>%-9d", fe->fe_rflow);
             else
-                printf("%12c", ' ');
+                if_printf(!json_set, "%12c", ' ');
 
-            printf("%4c", ' ');
+            if_printf(!json_set, "%4c", ' ');
             if (fe->fe_type == VP_TYPE_IP) {
-                printed = printf("%s:%-5d", in_src, ntohs(fe->fe_key.flow_sport));
+                printed = if_printf(!json_set, "%s:%-5d", in_src, ntohs(fe->fe_key.flow_sport));
                 for (k = printed; k < 46; k++)
-                    printf(" ");
-                printf("%4c", ' ');
-                printf("%3d (%d", fe->fe_key.flow_proto, fe->fe_vrf);
+                    if_printf(!json_set, " ");
+                if_printf(!json_set, "%4c", ' ');
+                if_printf(!json_set, "%3d (%d", fe->fe_key.flow_proto, fe->fe_vrf);
                 if (fe->fe_flags & VR_FLOW_FLAG_VRFT)
-                    printf("->%d", fe->fe_dvrf);
-                printf(")\n");
-                printf("%25c", ' ');
-                printf("%s:%-5d", in_dest, ntohs(fe->fe_key.flow_dport));
+                    if_printf(!json_set, "->%d", fe->fe_dvrf);
+                if_printf(!json_set, ")\n");
+                if_printf(!json_set, "%25c", ' ');
+                if_printf(!json_set, "%s:%-5d", in_dest, ntohs(fe->fe_key.flow_dport));
             } else if (fe->fe_type == VP_TYPE_IP6) {
-                printed = printf("%s:%-5d    ", in_src, ntohs(fe->fe_key.flow_sport));
+                printed = if_printf(!json_set, "%s:%-5d    ", in_src, ntohs(fe->fe_key.flow_sport));
                 for (k = printed; k < 46; k++)
-                    printf(" ");
-                printf("%4c", ' ');
-                printf("%3d (%d", fe->fe_key.flow_proto, fe->fe_vrf);
+                    if_printf(!json_set, " ");
+                if_printf(!json_set, "%4c", ' ');
+                if_printf(!json_set, "%3d (%d", fe->fe_key.flow_proto, fe->fe_vrf);
                 if (fe->fe_flags & VR_FLOW_FLAG_VRFT)
-                    printf("->%d", fe->fe_dvrf);
-                printf(")\n");
-                printf("%25c", ' ');
-                printf("%s:%-5d    ", in_dest, ntohs(fe->fe_key.flow_dport));
+                    if_printf(!json_set, "->%d", fe->fe_dvrf);
+                if_printf(!json_set, ")\n");
+                if_printf(!json_set, "%25c", ' ');
+                if_printf(!json_set, "%s:%-5d    ", in_dest, ntohs(fe->fe_key.flow_dport));
             }
 
-            printf("\n");
+            if_printf(!json_set, "\n");
 
-            switch (fe->fe_action) {
-            case VR_FLOW_ACTION_HOLD:
-                action = 'H';
-                break;
-
-            case VR_FLOW_ACTION_FORWARD:
-                action = 'F';
-                break;
-
-            case VR_FLOW_ACTION_DROP:
-                action = 'D';
+            action = flow_action_name(fe->fe_action, false)[0];
+            if (fe->fe_action == VR_FLOW_ACTION_DROP) {
                 need_drop_reason = 1;
                 drop_reason = flow_get_drop_reason(fe->fe_drop_reason);
-                break;
-
-            case VR_FLOW_ACTION_NAT:
-                action = 'N';
+            } else if (fe->fe_action == VR_FLOW_ACTION_NAT) {
                 need_flag_print = 1;
-                fi = 0;
-                for (j = 0; (j < (sizeof(fe->fe_flags) * 8)) &&
-                        fi < sizeof(flag_string); j++)
-                    switch ((1 << j) & fe->fe_flags) {
-                    case VR_FLOW_FLAG_SNAT:
-                        flag_string[fi++] = 'S';
-                        break;
-                    case VR_FLOW_FLAG_DNAT:
-                        flag_string[fi++] = 'D';
-                        break;
-                    case VR_FLOW_FLAG_SPAT:
-                        flag_string[fi++] = 'P';
-                        flag_string[fi++] = 's';
-                        break;
-                    case VR_FLOW_FLAG_DPAT:
-                        flag_string[fi++] = 'P';
-                        flag_string[fi++] = 'd';
-                        break;
-                    case VR_FLOW_FLAG_LINK_LOCAL:
-                        flag_string[fi++] = 'L';
-                    }
-
-                break;
-
-            default:
-                action = 'U';
+                flow_flags_string(flow_nat_flags, FLOW_ARRAY_SIZE(flow_nat_flags),
+                        fe->fe_flags, flag_string, sizeof(flag_string));
             }
 
-            printed = printf("(");
-            printed += printf("Gen: %u, ", fe->fe_gen_id);
+            printed = if_printf(!json_set, "(");
+            printed += if_printf(!json_set, "Gen: %u, ", fe->fe_gen_id);
             if ((fe->fe_type == VP_TYPE_IP) || (fe->fe_type == VP_TYPE_IP6))
-                printed += printf("K(nh):%u, ", fe->fe_key.flow_nh_id);
+                printed += if_printf(!json_set, "K(nh):%u, ", fe->fe_key.flow_nh_id);
 
-            printed += printf("Action:%c", action);
+            printed += if_printf(!json_set, "Action:%c", action);
             if (need_flag_print)
-                printed += printf("(%s)", flag_string);
+                printed += if_printf(!json_set, "(%s)", flag_string);
             if (need_drop_reason) {
                 if (drop_reason != NULL)
-                    printed += printf("(%s)", drop_reason);
+                    printed += if_printf(!json_set, "(%s)", drop_reason);
                 else
-                    printed += printf("(%u)", fe->fe_drop_reason);
+                    printed += if_printf(!json_set, "(%u)", fe->fe_drop_reason);
             }
 
-            printed += printf(", ");
-            printed += printf("Flags:");
-            if (fe->fe_flags & VR_FLOW_FLAG_EVICTED)
-                printed += printf("E");
-            if (fe->fe_flags & VR_FLOW_FLAG_EVICT_CANDIDATE)
-                printed += printf("Ec");
-            if (fe->fe_flags & VR_FLOW_FLAG_NEW_FLOW)
-                printed += printf("N");
-            if (fe->fe_flags & VR_FLOW_FLAG_MODIFIED)
-                printed += printf("M");
-            if (fe->fe_flags & VR_FLOW_FLAG_DELETE_MARKED)
-                printed += printf("Dm");
+            printed += if_printf(!json_set, ", ");
+            printed += if_printf(!json_set, "Flags:");
+            printed += flow_print_flags(flow_entry_flags,
+                    FLOW_ARRAY_SIZE(flow_entry_flags), fe->fe_flags, false, "");
 
-            printed += printf(", ");
+            printed += if_printf(!json_set, ", ");
             if (fe->fe_key.flow4_proto == VR_IP_PROTO_TCP) {
-                printed += printf("TCP:");
+                printed += if_printf(!json_set, "TCP:");
+                printed += flow_print_flags(flow_tcp_flags,
+                        FLOW_ARRAY_SIZE(flow_tcp_flags), fe->fe_tcp_flags,
+                        false, "");
 
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_SYN)
-                    printed += printf("S");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_SYN_R)
-                    printed += printf("Sr");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_ESTABLISHED)
-                    printed += printf("E");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_ESTABLISHED_R)
-                    printed += printf("Er");
-
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_FIN)
-                    printed += printf("F");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_FIN_R)
-                    printed += printf("Fr");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_RST)
-                    printed += printf("R");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_HALF_CLOSE)
-                    printed += printf("C");
-                if (fe->fe_tcp_flags & VR_FLOW_TCP_DEAD)
-                    printed += printf("D");
-
-                printed += printf(", ");
+                printed += if_printf(!json_set, ", ");
             }
 
             if (fe->fe_ecmp_nh_index >= 0)
-                printed += printf("E:%d, ", fe->fe_ecmp_nh_index);
+                printed += if_printf(!json_set, "E:%d, ", fe->fe_ecmp_nh_index);
 
-            printed += printf("QOS:%d, ", fe->fe_qos_id);
-            printed += printf("S(nh):%u, ", fe->fe_src_nh_index);
+            printed += if_printf(!json_set, "QOS:%d, ", fe->fe_qos_id);
+            printed += if_printf(!json_set, "S(nh):%u, ", fe->fe_src_nh_index);
             printed = print_new_line_if_required(printed, 70);
-            printed += printf(" Stats:%u/%u, ", fe->fe_stats.flow_packets,
+            printed += if_printf(!json_set, " Stats:%u/%u, ", fe->fe_stats.flow_packets,
                     fe->fe_stats.flow_bytes);
             printed = print_new_line_if_required(printed, 70);
 
             if (fe->fe_flags & VR_FLOW_FLAG_MIRROR) {
-                printed += printf(" Mirror Index :");
+                printed += if_printf(!json_set, " Mirror Index :");
                 if (fe->fe_mirror_id < VR_MAX_MIRROR_INDICES)
-                    printed += printf(" %d", fe->fe_mirror_id);
+                    printed += if_printf(!json_set, " %d", fe->fe_mirror_id);
                 if (fe->fe_sec_mirror_id < VR_MAX_MIRROR_INDICES)
-                    printed += printf(", %d, ", fe->fe_sec_mirror_id);
+                    printed += if_printf(!json_set, ", %d, ", fe->fe_sec_mirror_id);
                 printed = print_new_line_if_required(printed, 70);
             }
-            printed += printf(" SPort %d,", fe->fe_udp_src_port);
+            printed += if_printf(!json_set, " SPort %d,", fe->fe_udp_src_port);
             printed = print_new_line_if_required(printed, 70);
-            printf(" TTL %d,", fe->fe_ttl);
+            if_printf(!json_set, " TTL %d,", fe->fe_ttl);
             printed = print_new_line_if_required(printed, 70);
             if(fe->fe_underlay_ecmp_index >= 0) {
-                printf(" UnderlayEcmpIdx:%d,", fe->fe_underlay_ecmp_index);
+                if_printf(!json_set, " UnderlayEcmpIdx:%d,", fe->fe_underlay_ecmp_index);
                 printed = print_new_line_if_required(printed, 70);
             }
             if (fe->fe_flags1 & VR_FLOW_FLAG1_HBS_LEFT)
-                printed += printf(" HbsLeft,");
+                printed += if_printf(!json_set, " HbsLeft,");
             else if (fe->fe_flags1 & VR_FLOW_FLAG1_HBS_RIGHT)
-                printed += printf(" HbsRight,");
+                printed += if_printf(!json_set, " HbsRight,");
             inet_ntop(AF_INET, &fe->fe_src_info, in_dest, sizeof(in_dest));
-            printf(" Sinfo %s", in_dest);
-            printf(")");
+            if_printf(!json_set, " Sinfo %s", in_dest);
+            if_printf(!json_set, ")");
         }
 
         j = -1;
@@ -1518,27 +1950,248 @@ flow_dump_table(struct flow_table *ft)
                         (next_index * sizeof(*fe)));
             if (j == -1) {
                 if (!(fe->fe_flags & VR_FLOW_FLAG_ACTIVE))
-                    printf("%6d", i);
+                    if_printf(!json_set, "%6d", i);
 
-                printf("\n     Oflow entries:\n\t");
+                if_printf(!json_set, "\n     Oflow entries:\n\t");
                 j = 0;
             }
-            j += printf(" %d", ofe->fe_hentry.hentry_index);
+            j += if_printf(!json_set, " %d", ofe->fe_hentry.hentry_index);
             if (j > 65) {
-                printf("\n     ");
+                if_printf(!json_set, "\n     ");
                 j = 0;
             }
 
             next_index = ofe->fe_hentry.hentry_next_index;
             /* CEM-24972: memory mapped area for flow is pointing to incorrect memory location so next_index coming as 0 */
             if(!next_index) {
-                printf("\nERROR:flow file corrupted,reload vRouter module to recover\n");
+                if_printf(!json_set, "\nERROR:flow file corrupted,reload vRouter module to recover\n");
                 return;
             }
         }
 
         if ((fe->fe_flags & VR_FLOW_FLAG_ACTIVE) || (j != -1))
-            printf("\n\n");
+            if_printf(!json_set, "\n\n");
+    }
+
+    return;
+}
+
+/* "Listing flows matching (...)" of flow_dump_table() */
+static json_object *
+flow_match_json(void)
+{
+    char addr[INET6_ADDRSTRLEN];
+    json_object *json_match, *json_endpoints, *json_ep;
+
+    if (!(match_family || (match_proto > 0) || (match_vrf > 0)))
+        return NULL;
+
+    json_match = json_object_new_object();
+    json_endpoints = json_object_new_array();
+
+    /* "*" in the text output is null here */
+    if (match_ip1_set) {
+        json_ep = json_object_new_object();
+        json_object_object_add(json_ep, "Address", match_ip1 ?
+                json_new_string_or_null(inet_ntop(match_family, match_ip1,
+                        addr, INET6_ADDRSTRLEN)) : NULL);
+        json_object_object_add(json_ep, "Port", (match_port1 >= 0) ?
+                json_object_new_int(match_port1) : NULL);
+        json_object_array_add(json_endpoints, json_ep);
+    }
+
+    if (match_ip2_set) {
+        json_ep = json_object_new_object();
+        json_object_object_add(json_ep, "Address", match_ip2 ?
+                json_new_string_or_null(inet_ntop(match_family, match_ip2,
+                        addr, INET6_ADDRSTRLEN)) : NULL);
+        json_object_object_add(json_ep, "Port", (match_port2 >= 0) ?
+                json_object_new_int(match_port2) : NULL);
+        json_object_array_add(json_endpoints, json_ep);
+    }
+
+    json_object_object_add(json_match, "Endpoints", json_endpoints);
+    json_object_object_add(json_match, "Protocol", (match_proto >= 0) ?
+            json_new_string_or_null(vr_proto_string(match_proto)) : NULL);
+    json_object_object_add(json_match, "VRF", (match_vrf >= 0) ?
+            json_object_new_int(match_vrf) : NULL);
+
+    return json_match;
+}
+
+/* One active entry of flow_dump_table() */
+static json_object *
+flow_list_entry_json(unsigned int i, struct vr_flow_entry *fe)
+{
+    char in_src[INET6_ADDRSTRLEN], in_dest[INET6_ADDRSTRLEN];
+    const char *drop_reason;
+    bool is_ip;
+    json_object *json_fe;
+
+    is_ip = flow_entry_addresses(fe, in_src, in_dest);
+
+    json_fe = json_object_new_object();
+    json_object_object_add(json_fe, "Index", json_object_new_int(i));
+    json_object_object_add(json_fe, "Reverse Index", (fe->fe_rflow >= 0) ?
+            json_object_new_int(fe->fe_rflow) : NULL);
+    json_object_object_add(json_fe, "Source", is_ip ?
+            json_new_addr_port(in_src, ntohs(fe->fe_key.flow_sport)) : NULL);
+    json_object_object_add(json_fe, "Destination", is_ip ?
+            json_new_addr_port(in_dest, ntohs(fe->fe_key.flow_dport)) : NULL);
+    json_object_object_add(json_fe, "Proto",
+            json_object_new_int(fe->fe_key.flow_proto));
+    json_object_object_add(json_fe, "VRF", json_object_new_int(fe->fe_vrf));
+    json_object_object_add(json_fe, "Destination VRF",
+            (fe->fe_flags & VR_FLOW_FLAG_VRFT) ?
+            json_object_new_int(fe->fe_dvrf) : NULL);
+
+    json_object_object_add(json_fe, "Gen", json_object_new_int(fe->fe_gen_id));
+    json_object_object_add(json_fe, "K(nh)", is_ip ?
+            json_object_new_int(fe->fe_key.flow_nh_id) : NULL);
+
+    /* Action, NAT flags, drop reason */
+    json_object_object_add(json_fe, "Action",
+            json_object_new_string(flow_action_name(fe->fe_action, false)));
+    json_object_object_add(json_fe, "NAT",
+            flow_flags_json(flow_nat_flags, FLOW_ARRAY_SIZE(flow_nat_flags),
+                (fe->fe_action == VR_FLOW_ACTION_NAT) ? fe->fe_flags : 0, false));
+
+    if (fe->fe_action == VR_FLOW_ACTION_DROP) {
+        drop_reason = flow_get_drop_reason(fe->fe_drop_reason);
+        json_object_object_add(json_fe, "Drop Reason", drop_reason ?
+                json_object_new_string(drop_reason) :
+                json_object_new_int(fe->fe_drop_reason));
+    } else {
+        json_object_object_add(json_fe, "Drop Reason", NULL);
+    }
+
+    json_object_object_add(json_fe, "Flags",
+            flow_flags_json(flow_entry_flags, FLOW_ARRAY_SIZE(flow_entry_flags),
+                fe->fe_flags, false));
+    json_object_object_add(json_fe, "TCP",
+            flow_flags_json(flow_tcp_flags, FLOW_ARRAY_SIZE(flow_tcp_flags),
+                (fe->fe_key.flow4_proto == VR_IP_PROTO_TCP) ? fe->fe_tcp_flags : 0,
+                false));
+
+    json_object_object_add(json_fe, "E", (fe->fe_ecmp_nh_index >= 0) ?
+            json_object_new_int(fe->fe_ecmp_nh_index) : NULL);
+    json_object_object_add(json_fe, "QOS", json_object_new_int(fe->fe_qos_id));
+    json_object_object_add(json_fe, "S(nh)",
+            json_object_new_int(fe->fe_src_nh_index));
+    json_object_object_add(json_fe, "Stats",
+            json_new_packets_bytes(fe->fe_stats.flow_packets,
+                fe->fe_stats.flow_bytes));
+    json_object_object_add(json_fe, "Mirror Index", flow_mirror_index_json(fe));
+    json_object_object_add(json_fe, "SPort",
+            json_object_new_int(fe->fe_udp_src_port));
+    json_object_object_add(json_fe, "TTL", json_object_new_int(fe->fe_ttl));
+    json_object_object_add(json_fe, "UnderlayEcmpIdx",
+            (fe->fe_underlay_ecmp_index >= 0) ?
+            json_object_new_int(fe->fe_underlay_ecmp_index) : NULL);
+
+    if (fe->fe_flags1 & VR_FLOW_FLAG1_HBS_LEFT)
+        json_object_object_add(json_fe, "Hbs", json_object_new_string("Left"));
+    else if (fe->fe_flags1 & VR_FLOW_FLAG1_HBS_RIGHT)
+        json_object_object_add(json_fe, "Hbs", json_object_new_string("Right"));
+    else
+        json_object_object_add(json_fe, "Hbs", NULL);
+
+    json_object_object_add(json_fe, "Sinfo",
+            json_new_string_or_null(inet_ntop(AF_INET, &fe->fe_src_info,
+                    in_dest, sizeof(in_dest))));
+
+    return json_fe;
+}
+
+/*
+ * JSON counterpart of flow_dump_table(): builds the JSON object of the
+ * flow table for -l/--dump/--match. Must not print anything.
+ */
+static void
+flow_dump_table_json(struct flow_table *ft)
+{
+    unsigned int i, next_index;
+    bool corrupted = false;
+    struct vr_flow_entry *fe, *ofe;
+    json_object *json_obj, *json_arr, *json_rows, *json_fe, *json_oflow;
+
+    /* Flow table(size ..., entries ...) */
+    json_obj = json_object_new_object();
+    json_object_object_add(json_obj, "size", json_object_new_int64(ft->ft_span));
+    json_object_object_add(json_obj, "entries",
+            json_object_new_int64(ft->ft_num_entries));
+    json_object_object_add(json_root, "Flow table", json_obj);
+
+    /* Entries: Created ... */
+    json_obj = json_object_new_object();
+    json_object_object_add(json_obj, "Created", json_object_new_int64(ft->ft_created));
+    json_object_object_add(json_obj, "Added", json_object_new_int64(ft->ft_added));
+    json_object_object_add(json_obj, "Deleted", json_object_new_int64(ft->ft_deleted));
+    json_object_object_add(json_obj, "Changed", json_object_new_int64(ft->ft_changed));
+    json_object_object_add(json_obj, "Processed",
+            json_object_new_int64(ft->ft_processed));
+    json_object_object_add(json_obj, "Used Overflow entries",
+            json_object_new_int64(ft->ft_oflow_entries));
+    json_object_object_add(json_root, "Entries", json_obj);
+
+    /* (Created Flows/CPU: ...)(oflows ...) */
+    json_arr = json_object_new_array();
+    for (i = 0; i < ft->ft_hold_stat_count; i++)
+        json_object_array_add(json_arr, json_object_new_int64(ft->ft_hold_stat[i]));
+    json_object_object_add(json_root, "Created Flows/CPU", json_arr);
+    json_object_object_add(json_root, "oflows",
+            json_object_new_int64(ft->ft_hold_oflows));
+
+    json_object_object_add(json_root, "Listing flows matching", flow_match_json());
+
+    json_rows = json_object_new_array();
+    json_object_object_add(json_root, table_name, json_rows);
+
+    for (i = 0; i < ft->ft_num_entries; i++) {
+        fe = (struct vr_flow_entry *)((char *)ft->ft_entries + (i * sizeof(*fe)));
+        json_fe = NULL;
+
+        if (fe->fe_flags & VR_FLOW_FLAG_ACTIVE) {
+            if (!flow_entry_is_listed(fe))
+                continue;
+            json_fe = flow_list_entry_json(i, fe);
+        }
+
+        /* Oflow entries */
+        json_oflow = json_object_new_array();
+        next_index = fe->fe_hentry.hentry_next_index;
+        while (next_index != VR_INVALID_HENTRY_INDEX) {
+            ofe = (struct vr_flow_entry *)((char *)ft->ft_entries +
+                        (next_index * sizeof(*fe)));
+            json_object_array_add(json_oflow,
+                    json_object_new_int(ofe->fe_hentry.hentry_index));
+
+            next_index = ofe->fe_hentry.hentry_next_index;
+            /* CEM-24972: see flow_dump_table() */
+            if (!next_index) {
+                json_object_object_add(json_root, "Error",
+                        json_object_new_string("flow file corrupted, "
+                            "reload vRouter module to recover"));
+                corrupted = true;
+                break;
+            }
+        }
+
+        /* Inactive entries are listed only if they head an overflow chain */
+        if (!json_fe && json_object_array_length(json_oflow)) {
+            json_fe = json_object_new_object();
+            json_object_object_add(json_fe, "Index", json_object_new_int(i));
+        }
+
+        if (json_fe) {
+            json_object_object_add(json_fe, "Oflow entries", json_oflow);
+            json_object_array_add(json_rows, json_fe);
+        } else {
+            json_object_put(json_oflow);
+        }
+
+        if (corrupted)
+            return;
     }
 
     return;
@@ -1548,6 +2201,8 @@ static void
 flow_list(void)
 {
     flow_dump_table(&main_table);
+    if (json_set)
+        flow_dump_table_json(&main_table);
     return;
 }
 
@@ -2192,13 +2847,14 @@ Usage(void)
     printf("           [--sock-dir <netlink socket dir>\n");
     printf("           [--mirror=mirror table index]\n");
     printf("           [--match \"match_string\"\n");
-    printf("           [-l]\n");
+    printf("           [-l|--dump]\n");
     printf("           [--show-evicted]\n");
     printf("           [-r]\n");
     printf("           [-s]\n");
     printf("           [-p flow_count]\n");
     printf("           [-b bunch_count]\n");
     printf("           [-F]\n");
+    printf("           [--json]\n");
     printf("\n");
 
     printf("-f <flow_index>  Set forward action for flow at flow_index <flow_index>\n");
@@ -2218,10 +2874,12 @@ Usage(void)
     printf("                       --match \"10.204.217.10:56910 & vrf 0 & proto tcp\"\n");
     printf("                       --match \"10.204.217.10:56910,169.254.0.3:22 & vrf 0 & proto tcp\"\n");
     printf("                               proto {tcp, udp, icmp, icmp6, sctp}\n");
-    printf("-l               List flows\n");
+    printf("-l, --dump       List flows\n");
     printf("--show-evicted   Show evicted flows too\n");
     printf("-r               Start dumping flow setup rate\n");
     printf("-s               Start dumping flow stats\n");
+    printf("--json           Formats the output as a JSON\n");
+    printf("                 (only with -l, --dump, --match and --get)\n");
     printf("--help           Print this help\n");
 
     exit(-EINVAL);
@@ -2236,6 +2894,8 @@ enum opt_flow_index {
     HELP_OPT_INDEX,
     FORCE_EVICT_OPT_INDEX,
     SOCK_DIR_OPT_INDEX,
+    JSON_OPT_INDEX,
+    DUMP_OPT_INDEX,
     MAX_OPT_INDEX
 };
 
@@ -2248,6 +2908,9 @@ static struct option long_options[] = {
     [HELP_OPT_INDEX]            = {"help",          no_argument,       &help_set,           1},
     [FORCE_EVICT_OPT_INDEX]     = {"force-evict",   required_argument, &force_evict_set,    1},
     [SOCK_DIR_OPT_INDEX]        = {"sock-dir",      required_argument, &sock_dir_set,       1},
+    [JSON_OPT_INDEX]            = {"json",          no_argument,       &json_set,           1},
+    /* --dump is an alias of -l */
+    [DUMP_OPT_INDEX]            = {"dump",          no_argument,       &list,               1},
     [MAX_OPT_INDEX]             = { NULL,           0,                 0,                   0}
 };
 
@@ -2260,6 +2923,14 @@ validate_options(void)
 
     if (show_evicted_set && !list)
         Usage();
+
+    /* --json is valid only for listing (-l, --dump, --match) and --get */
+    if (json_set) {
+        if (rate || stats || perf || flush)
+            Usage();
+        if (!list && (flow_cmd != 'g'))
+            Usage();
+    }
 
     return;
 }
@@ -2539,6 +3210,10 @@ parse_long_opts(int opt_flow_index, char *opt_arg)
     case SHOW_EVICTED_OPT_INDEX:
         break;
 
+    case JSON_OPT_INDEX:
+    case DUMP_OPT_INDEX:
+        break;
+
     case FORCE_EVICT_OPT_INDEX:
         flow_index = strtoul(opt_arg, NULL, 0);
         if (errno)
@@ -2568,7 +3243,7 @@ main(int argc, char *argv[])
 
     flow_fill_nl_callbacks();
 
-    while ((opt = getopt_long(argc, argv, "d:f:g:i:e:p:u:b:lrsF",
+    while ((opt = getopt_long(argc, argv, "d:f:g:i:e:p:u:b:jlrsF",
                     long_options, &option_index)) >= 0) {
         switch (opt) {
         case 'f':
@@ -2578,6 +3253,10 @@ main(int argc, char *argv[])
         case 'e':
             flow_cmd = opt;
             flow_index = strtoul(optarg, NULL, 0);
+            break;
+
+        case 'j':
+            json_set = 1;
             break;
 
         case 'l':
@@ -2631,6 +3310,14 @@ main(int argc, char *argv[])
     }
 
     validate_options();
+
+    if (json_set) {
+        json_root = json_object_new_object();
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
+    }
 
     ret = flow_table_setup();
     if (ret < 0)

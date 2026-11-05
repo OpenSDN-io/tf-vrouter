@@ -53,7 +53,7 @@ env.StaticLibrary(libvrutil, libvrutil_objs)
 
 env.Replace(LIBPATH = env['TOP_LIB'])
 env.Append(LIBPATH = ['.', '../sandesh'])
-env.Replace(LIBS = [libvrutil, 'sandesh-c', 'dp_sandesh_c'])
+env.Replace(LIBS = [libvrutil, 'json-c', 'sandesh-c', 'dp_sandesh_c'])
 
 # Build individual utils
 

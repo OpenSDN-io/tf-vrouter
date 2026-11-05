@@ -31,7 +31,7 @@ libvrutil_objs.append(env.Object('unix_util.lo', '../unix_util.c'))
 env.Replace(LIBPATH = env['TOP_LIB'])
 env.Append(LIBPATH = ['.', '../../sandesh', './vhost/lib/'])
 env.Replace(LIBS = [libvrutil, 'sandesh-c', 'dp_sandesh_c', 'xml2'])
-env.Append(LIBS = ['pcap', 'rt', 'nl-3', 'nl-genl-3'])
+env.Append(LIBS = ['pcap', 'rt', 'nl-3', 'nl-genl-3', 'json-c'])
 
 sandesh_gen = env.Program('sandesh_gen.c')
 

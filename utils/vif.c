@@ -15,6 +15,8 @@
 #include <ctype.h>
 #include <time.h>
 
+#include <json-c/json.h>
+
 #include "vr_os.h"
 
 #include <sys/types.h>
@@ -91,7 +93,7 @@ static int add_set, create_set, get_set, list_set;
 static int kindex_set, type_set, transport_set, help_set, set_set, vlan_set, dhcp_set;
 static int vrf_set, mac_set, delete_set, policy_set, pmd_set, vindex_set, pci_set;
 static int xconnect_set, vif_set, vhost_phys_set, core_set, rate_set, drop_set;
-static int sock_dir_set, clear_stats_set;
+static int sock_dir_set, clear_stats_set, json_set = 0;
 
 static unsigned int vr_op, vr_if_type;
 static bool dump_pending = false;
@@ -109,6 +111,14 @@ static struct timeval last_time;
 
 static bool first_rate_iter = false;
 
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
+static json_object *json_vrf_table = NULL;
+
+const char *table_name = "vif";
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
 
 /*
  * How many times we partially ignore function call vr_interface_req_process.
@@ -126,6 +136,7 @@ static void Usage(void);
 static void usage_internal(const char *msg);
 static void list_header_print(void);
 static void list_get_print(vr_interface_req *);
+static void list_get_json(vr_interface_req *);
 static void list_rate_print(vr_interface_req *);
 static void rate_process(vr_interface_req *req, vr_interface_req *prev_req);
 static void rate_stats_diff(vr_interface_req *, vr_interface_req *);
@@ -273,6 +284,47 @@ vr_if_flags(int flags)
     return flag_string;
 }
 
+static json_object *
+vr_if_flags_json(int flags)
+{
+    unsigned int i, array_size;
+    json_object *json_flags = json_object_new_array();
+
+    array_size = sizeof(flag_metadata) / sizeof(flag_metadata[0]);
+    for (i = 0; i < array_size; i++) {
+        if (flags & flag_metadata[i].vuf_flag)
+            json_object_array_add(json_flags,
+                    json_object_new_string(flag_metadata[i].vuf_flag_symbol));
+    }
+
+    return json_flags;
+}
+
+static json_object *
+json_new_string_or_null(const char *str)
+{
+    return str ? json_object_new_string(str) : NULL;
+}
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+static void
+add_interface_to_json(json_object *json_if)
+{
+    if (get_set) {
+        json_object_object_add(json_root, table_name, json_if);
+    } else if (list_set) {
+        json_object_array_add(json_rows, json_if);
+    }
+}
+
 static void
 vr_interface_print_header(void)
 {
@@ -280,22 +332,22 @@ vr_interface_print_header(void)
 
     array_size = sizeof(flag_metadata) / sizeof(flag_metadata[0]);
 
-    printf("Vrouter Interface Table\n\n");
+    if_printf(!json_set, "Vrouter Interface Table\n\n");
 
-    printf("Flags: ");
+    if_printf(!json_set, "Flags: ");
 
     for (i = 0; i < array_size; i++) {
         if (i) {
             if (!(i % 4))
-                printf("\n       ");
+                if_printf(!json_set, "\n       ");
             else
-                printf(", ");
+                if_printf(!json_set, ", ");
         }
-        printf("%s=%s", flag_metadata[i].vuf_flag_symbol,
+        if_printf(!json_set, "%s=%s", flag_metadata[i].vuf_flag_symbol,
                 flag_metadata[i].vuf_flag_string);
     }
 
-    printf("\n\n");
+    if_printf(!json_set, "\n\n");
     return;
 }
 
@@ -303,7 +355,8 @@ static void
 drop_stats_req_process(void *s_req)
 {
     vr_drop_stats_req *stats = (vr_drop_stats_req *)s_req;
-    vr_print_drop_stats(stats, core);
+    if (!json_set)
+        vr_print_drop_stats(stats, core);
 
     return;
 }
@@ -312,8 +365,19 @@ static void
 vrf_assign_req_process(void *s)
 {
     vr_vrf_assign_req *req = (vr_vrf_assign_req *)s;
+    json_object *json_var;
 
-    printf("%d:%d, ", req->var_vlan_id, req->var_vif_vrf);
+    if_printf(!json_set, "%d:%d, ", req->var_vlan_id, req->var_vif_vrf);
+
+    if (json_set && json_vrf_table) {
+        json_var = json_object_new_object();
+        json_object_object_add(json_var, "vlan",
+                json_object_new_int(req->var_vlan_id));
+        json_object_object_add(json_var, "vrf",
+                json_object_new_int(req->var_vif_vrf));
+        json_object_array_add(json_vrf_table, json_var);
+    }
+
     var_marker = req->var_vlan_id;
 
     return;
@@ -325,7 +389,7 @@ vr_interface_print_head_space(void)
     int i;
 
     for (i = 0; i < 12; i++)
-        printf(" ");
+        if_printf(!json_set, " ");
     return i;
 }
 
@@ -360,7 +424,7 @@ static void
 vr_interface_core_print(void)
 {
     if (core != (unsigned)-1) {
-        printf("Core %u ", core);
+        if_printf(!json_set, "Core %u ", core);
     }
 }
 
@@ -368,8 +432,8 @@ static void
 vr_interface_nombufs_print(uint64_t nombufs)
 {
     if (nombufs)
-        printf(" no mbufs:%" PRId64, nombufs);
-    printf("\n");
+        if_printf(!json_set, " no mbufs:%" PRId64, nombufs);
+    if_printf(!json_set, "\n");
 }
 
 static void
@@ -380,7 +444,7 @@ vr_interface_pbem_counters_print(const char *title, bool print_always,
     if (print_always || packets || bytes || errors) {
         vr_interface_print_head_space();
         vr_interface_core_print();
-        printf("%s packets:%" PRId64 "  bytes:%" PRId64 " errors:%" PRId64,
+        if_printf(!json_set, "%s packets:%" PRId64 "  bytes:%" PRId64 " errors:%" PRId64,
                 title, packets, bytes, errors);
         vr_interface_nombufs_print(nombufs);
     }
@@ -394,10 +458,10 @@ vr_interface_pesm_counters_print(const char *title, bool print_always,
     if (print_always || packets || errors) {
         vr_interface_print_head_space();
         vr_interface_core_print();
-        printf("%s packets:%" PRId64 " errors:%" PRId64,
+        if_printf(!json_set, "%s packets:%" PRId64 " errors:%" PRId64,
                 title, packets, errors);
         if (syscalls)
-            printf(" syscalls:%" PRId64, syscalls);
+            if_printf(!json_set, " syscalls:%" PRId64, syscalls);
         vr_interface_nombufs_print(nombufs);
     }
 }
@@ -409,7 +473,7 @@ vr_interface_pe_counters_print(const char *title, bool print_always,
     if (print_always || packets || errors) {
         vr_interface_print_head_space();
         vr_interface_core_print();
-        printf("%s packets:%" PRId64 " errors:%" PRId64 "\n",
+        if_printf(!json_set, "%s packets:%" PRId64 " errors:%" PRId64 "\n",
                 title, packets, errors);
     }
 }
@@ -421,11 +485,11 @@ vr_interface_e_per_lcore_counters_print(const char *title, bool print_always,
     unsigned int i;
 
     vr_interface_print_head_space();
-    printf("%s errors to lcore", title);
+    if_printf(!json_set, "%s errors to lcore", title);
     for (i = 0; i < size; i++) {
-        printf(" %" PRId64 , errors[i]);
+        if_printf(!json_set, " %" PRId64 , errors[i]);
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 }
 
 /* Display Fabric(Master) & bond Slave information only on DPDK platforms */
@@ -441,7 +505,7 @@ vr_interface_fabric_info(vr_interface_req *req)
         return;
 
     vr_interface_print_head_space();
-    printf("Fabric Interface: %s  Status: %s  Driver: %s\n",
+    if_printf(!json_set, "Fabric Interface: %s  Status: %s  Driver: %s\n",
             req->vifr_fab_name, fabric_link[(req->vifr_intf_status &
                 0x01)], req->vifr_fab_drv_name);
 
@@ -450,7 +514,7 @@ vr_interface_fabric_info(vr_interface_req *req)
 
     for(i = 0; i < req->vifr_num_bond_slave; i++) {
         vr_interface_print_head_space();
-        printf("Slave Interface(%d): %s  Status: %s  Driver: %s\n",
+        if_printf(!json_set, "Slave Interface(%d): %s  Status: %s  Driver: %s\n",
                 i, p_name, fabric_link[(req->vifr_intf_status >>
                     (i + 1)) & 0x01], p_drv_name);
 
@@ -468,11 +532,56 @@ vr_interface_vlan_info(vr_interface_req *req)
 
     if(req->vifr_vlan_tag != VLAN_ID_INVALID && req->vifr_vlan_name != NULL ) {
         vr_interface_print_head_space();
-        printf("Vlan Id: %d",req->vifr_vlan_tag);
+        if_printf(!json_set, "Vlan Id: %d",req->vifr_vlan_tag);
         if(strlen(req->vifr_vlan_name))
-            printf(" VLAN fwd Interface: %s",req->vifr_vlan_name);
-        printf("\n");
+            if_printf(!json_set, " VLAN fwd Interface: %s",req->vifr_vlan_name);
+        if_printf(!json_set, "\n");
     }
+}
+
+static void
+json_add_fat_flow_aggr(json_object *json_rule, const char *key, int af,
+        void *addr, int mask, int plen)
+{
+    char addr_str[INET6_ADDRSTRLEN];
+    char prefix[INET6_ADDRSTRLEN + 8];
+    json_object *json_aggr = json_object_new_object();
+
+    if (inet_ntop(af, addr, addr_str, sizeof(addr_str)))
+        snprintf(prefix, sizeof(prefix), "%s/%d", addr_str, mask);
+    else
+        snprintf(prefix, sizeof(prefix), "/%d", mask);
+
+    json_object_object_add(json_aggr, "Prefix", json_object_new_string(prefix));
+    json_object_object_add(json_aggr, "AggregatePlen", json_object_new_int(plen));
+    json_object_object_add(json_rule, key, json_aggr);
+}
+
+static json_object *
+json_new_counters(uint64_t packets, uint64_t bytes, uint64_t errors)
+{
+    json_object *json_cnt = json_object_new_object();
+
+    json_object_object_add(json_cnt, "packets", json_object_new_int64(packets));
+    json_object_object_add(json_cnt, "bytes", json_object_new_int64(bytes));
+    json_object_object_add(json_cnt, "errors", json_object_new_int64(errors));
+
+    return json_cnt;
+}
+
+static json_object *
+json_new_mirror_md(int8_t *md, unsigned int size)
+{
+    unsigned int i;
+    char byte_str[4];
+    json_object *json_md = json_object_new_array();
+
+    for (i = 0; i < size; i++) {
+        snprintf(byte_str, sizeof(byte_str), "%x", 0xFF & md[i]);
+        json_object_array_add(json_md, json_object_new_string(byte_str));
+    }
+
+    return json_md;
 }
 
 static void
@@ -492,19 +601,19 @@ list_get_print(vr_interface_req *req)
         print_zero = true;
     }
 
-    printed = printf("vif%d/%d", req->vifr_rid, req->vifr_idx);
+    printed = if_printf(!json_set, "vif%d/%d", req->vifr_rid, req->vifr_idx);
     for (; printed < 12; printed++)
-        printf(" ");
+        if_printf(!json_set, " ");
 
     if (req->vifr_flags & VIF_FLAG_PMD) {
-        printf("PMD: %d", req->vifr_os_idx);
+        if_printf(!json_set, "PMD: %d", req->vifr_os_idx);
     } else if (platform == DPDK_PLATFORM || platform == VTEST_PLATFORM) {
         switch (req->vifr_type) {
             case VIF_TYPE_PHYSICAL:
                 if(req->vifr_flags & VIF_FLAG_MOCK_DEVICE)
-                    printf("PCI: Mock");
+                    if_printf(!json_set, "PCI: Mock");
                 else
-                    printf("PCI: ""%.4" PRIx16 ":%.2" PRIx8 ":%.2" PRIx8 ".%" PRIx8,
+                    if_printf(!json_set, "PCI: ""%.4" PRIx16 ":%.2" PRIx8 ":%.2" PRIx8 ".%" PRIx8,
                             (uint16_t)(req->vifr_os_idx >> 16),
                             (uint8_t)(req->vifr_os_idx >> 8) & 0xFF,
                             (uint8_t)(req->vifr_os_idx >> 3) & 0x1F,
@@ -512,56 +621,56 @@ list_get_print(vr_interface_req *req)
                 break;
 
             case VIF_TYPE_MONITORING:
-                printf("Monitoring: %s for vif%d/%d", req->vifr_name,
+                if_printf(!json_set, "Monitoring: %s for vif%d/%d", req->vifr_name,
                         req->vifr_rid, req->vifr_os_idx);
                 break;
 
             default:
                 if (req->vifr_name)
-                    printf("%s: %s", vr_if_transport_string(req),
+                    if_printf(!json_set, "%s: %s", vr_if_transport_string(req),
                             req->vifr_name);
                 if (req->vifr_flags & VIF_FLAG_MOCK_DEVICE)
-                    printf(" Mock");
+                    if_printf(!json_set, " Mock");
                 break;
         }
 
     } else {
         if (req->vifr_os_idx > 0) {
-            printf("OS: %s", if_indextoname(req->vifr_os_idx, name));
+            if_printf(!json_set, "OS: %s", if_indextoname(req->vifr_os_idx, name));
         } else {
-            printf("    %s", req->vifr_name);
+            if_printf(!json_set, "    %s", req->vifr_name);
         }
     }
 
     if ((req->vifr_type == VIF_TYPE_PHYSICAL) &&
             (!(req->vifr_flags & VIF_FLAG_MOCK_DEVICE))) {
         if (req->vifr_speed >= 0) {
-            printf(" (Speed %d,", req->vifr_speed);
+            if_printf(!json_set, " (Speed %d,", req->vifr_speed);
             if (req->vifr_duplex >= 0)
-                printf(" Duplex %d", req->vifr_duplex);
-            printf(")");
+                if_printf(!json_set, " Duplex %d", req->vifr_duplex);
+            if_printf(!json_set, ")");
         }
     } else if (req->vifr_type == VIF_TYPE_VIRTUAL_VLAN) {
-        printf(" Vlan(o/i)(,S): %d/%d", req->vifr_ovlan_id, req->vifr_vlan_id);
+        if_printf(!json_set, " Vlan(o/i)(,S): %d/%d", req->vifr_ovlan_id, req->vifr_vlan_id);
         if (req->vifr_src_mac_size && req->vifr_src_mac) {
             for (i = 0; i < (req->vifr_src_mac_size / VR_ETHER_ALEN); i = i + 1) {
-                printf(", "MAC_FORMAT, MAC_VALUE((uint8_t *)
+                if_printf(!json_set, ", "MAC_FORMAT, MAC_VALUE((uint8_t *)
                             (req->vifr_src_mac + (i * VR_ETHER_ALEN))));
-                printf(" Bridge Index: %d", req->vifr_bridge_idx[i]);
+                if_printf(!json_set, " Bridge Index: %d", req->vifr_bridge_idx[i]);
             }
         }
     }
 
     if (req->vifr_parent_vif_idx >= 0)
-        printf(" Parent:vif0/%d", req->vifr_parent_vif_idx);
+        if_printf(!json_set, " Parent:vif0/%d", req->vifr_parent_vif_idx);
 
     if (req->vifr_nh_id != 0)
-        printf(" NH: %d", req->vifr_nh_id);
+        if_printf(!json_set, " NH: %d", req->vifr_nh_id);
 
-    printf("\n");
+    if_printf(!json_set, "\n");
 
     vr_interface_print_head_space();
-    printf("Type:%s HWaddr:"MAC_FORMAT" IPaddr:%s\n",
+    if_printf(!json_set, "Type:%s HWaddr:"MAC_FORMAT" IPaddr:%s\n",
             vr_get_if_type_string(req->vifr_type),
             MAC_VALUE((uint8_t *)req->vifr_mac), inet_ntop(AF_INET,
                 &req->vifr_ip, ip_addr, INET_ADDRSTRLEN));
@@ -570,18 +679,18 @@ list_get_print(vr_interface_req *req)
         *tmp = req->vifr_ip6_u;
         *(tmp + 1) = req->vifr_ip6_l;
         vr_interface_print_head_space();
-        printf("IP6addr:%s\n", inet_ntop(AF_INET6, ip6_ip, ip6_addr,
+        if_printf(!json_set, "IP6addr:%s\n", inet_ntop(AF_INET6, ip6_ip, ip6_addr,
                                                     INET6_ADDRSTRLEN));
     }
     vr_interface_print_head_space();
-    printf("Vrf:%d Mcast Vrf:%d Flags:%s QOS:%d Ref:%d", req->vifr_vrf,
+    if_printf(!json_set, "Vrf:%d Mcast Vrf:%d Flags:%s QOS:%d Ref:%d", req->vifr_vrf,
             req->vifr_mcast_vrf, req->vifr_flags ?
             vr_if_flags(req->vifr_flags) : "NULL" ,
             req->vifr_qos_map_index, req->vifr_ref_cnt);
     if (req->vifr_flags & (VIF_FLAG_MIRROR_TX | VIF_FLAG_MIRROR_RX)) {
-        printf(" Mirror index %d\n", req->vifr_mir_id);
+        if_printf(!json_set, " Mirror index %d\n", req->vifr_mir_id);
     } else {
-        printf("\n");
+        if_printf(!json_set, "\n");
     }
 
     if (platform == DPDK_PLATFORM || platform == VTEST_PLATFORM) {
@@ -610,43 +719,43 @@ list_get_print(vr_interface_req *req)
             req->vifr_obytes, req->vifr_oerrors, 0);
     if (req->vifr_isid || req->vifr_pbb_mac_size) {
         vr_interface_print_head_space();
-        printf("ISID: %d Bmac: "MAC_FORMAT"\n",
+        if_printf(!json_set, "ISID: %d Bmac: "MAC_FORMAT"\n",
                 req->vifr_isid, MAC_VALUE((uint8_t *)req->vifr_pbb_mac));
     }
     vr_interface_print_head_space();
-    printf("Drops:%" PRIu64 "\n", req->vifr_dpackets);
+    if_printf(!json_set, "Drops:%" PRIu64 "\n", req->vifr_dpackets);
 
 
     if (req->vifr_in_mirror_md_size) {
         printed = vr_interface_print_head_space();
-        len = printf("Ingress Mirror Metadata: ");
+        len = if_printf(!json_set, "Ingress Mirror Metadata: ");
         printed += len;
         for (i = 0; i < req->vifr_in_mirror_md_size; i++) {
-            printed += printf("%x ", 0xFF & req->vifr_in_mirror_md[i]);
+            printed += if_printf(!json_set, "%x ", 0xFF & req->vifr_in_mirror_md[i]);
             if (printed > 68) {
-                printf("\n");
+                if_printf(!json_set, "\n");
                 printed = vr_interface_print_head_space();
-                printf("%*c", len, ' ');
+                if_printf(!json_set, "%*c", len, ' ');
                 printed += len;
             }
         }
-        printf("\n");
+        if_printf(!json_set, "\n");
     }
 
     if (req->vifr_out_mirror_md_size) {
         printed = vr_interface_print_head_space();
-        len = printf("Egress Mirror Metadata: ");
+        len = if_printf(!json_set, "Egress Mirror Metadata: ");
         printed += len;
         for (i = 0; i < req->vifr_out_mirror_md_size; i++) {
-            printed += printf("%x ", 0xFF & req->vifr_out_mirror_md[i]);
+            printed += if_printf(!json_set, "%x ", 0xFF & req->vifr_out_mirror_md[i]);
             if (printed > 68) {
-                printf("\n");
+                if_printf(!json_set, "\n");
                 printed = vr_interface_print_head_space();
-                printf("%*c", len, ' ');
+                if_printf(!json_set, "%*c", len, ' ');
                 printed += len;
             }
         }
-        printf("\n");
+        if_printf(!json_set, "\n");
 
     }
 
@@ -662,9 +771,9 @@ list_get_print(vr_interface_req *req)
     }
 
     if (req->vifr_fat_flow_protocol_port_size) {
-        printf("\n");
+        if_printf(!json_set, "\n");
         vr_interface_print_head_space();
-        printf("FatFlow rules: \n");
+        if_printf(!json_set, "FatFlow rules: \n");
         for (i = 0; i < req->vifr_fat_flow_protocol_port_size; i++) {
             proto = VIF_FAT_FLOW_PROTOCOL(req->vifr_fat_flow_protocol_port[i]);
             port = VIF_FAT_FLOW_PORT(req->vifr_fat_flow_protocol_port[i]);
@@ -676,41 +785,41 @@ list_get_print(vr_interface_req *req)
             }
 
             vr_interface_print_head_space();
-            printf("\t");
-            printf("%d:", proto);
+            if_printf(!json_set, "\t");
+            if_printf(!json_set, "%d:", proto);
             if (port) {
-                printf("%d ", port);
+                if_printf(!json_set, "%d ", port);
             } else {
-                printf("%c", '*');
+                if_printf(!json_set, "%c", '*');
             }
             if (port_data == VIF_FAT_FLOW_PORT_SIP_IGNORE)
-                printf(" - Sip");
+                if_printf(!json_set, " - Sip");
             if (port_data == VIF_FAT_FLOW_PORT_DIP_IGNORE)
-                printf(" - Dip");
+                if_printf(!json_set, " - Dip");
 
             switch (aggr_data) {
                 case VR_AGGREGATE_SRC_IPV4:
                      ip = (uint32_t *) &req->vifr_fat_flow_src_prefix_l[i];
-                     printf(" AggrSrc %s/%d %d",
+                     if_printf(!json_set, " AggrSrc %s/%d %d",
                             inet_ntop(AF_INET, ip, ip_addr, INET_ADDRSTRLEN),
                             req->vifr_fat_flow_src_prefix_mask[i],
                             req->vifr_fat_flow_src_aggregate_plen[i]);
                      break;
                 case VR_AGGREGATE_DST_IPV4:
                      ip = (uint32_t *) &req->vifr_fat_flow_dst_prefix_l[i];
-                     printf(" AggrDst %s/%d %d",
+                     if_printf(!json_set, " AggrDst %s/%d %d",
                             inet_ntop(AF_INET, ip, ip_addr, INET_ADDRSTRLEN),
                             req->vifr_fat_flow_dst_prefix_mask[i],
                             req->vifr_fat_flow_dst_aggregate_plen[i]);
                      break;
                 case VR_AGGREGATE_SRC_DST_IPV4:
                      ip = (uint32_t *) &req->vifr_fat_flow_src_prefix_l[i];
-                     printf(" AggrSrc %s/%d %d",
+                     if_printf(!json_set, " AggrSrc %s/%d %d",
                             inet_ntop(AF_INET, ip, ip_addr, INET_ADDRSTRLEN),
                             req->vifr_fat_flow_src_prefix_mask[i],
                             req->vifr_fat_flow_src_aggregate_plen[i]);
                      ip = (uint32_t *) &req->vifr_fat_flow_dst_prefix_l[i];
-                     printf(" AggrDst %s/%d %d",
+                     if_printf(!json_set, " AggrDst %s/%d %d",
                             inet_ntop(AF_INET, ip, ip_addr, INET_ADDRSTRLEN),
                             req->vifr_fat_flow_dst_prefix_mask[i],
                             req->vifr_fat_flow_dst_aggregate_plen[i]);
@@ -719,7 +828,7 @@ list_get_print(vr_interface_req *req)
                      tmp = (uint64_t *)ip6_ip;
                      *tmp = req->vifr_fat_flow_src_prefix_h[i];
                      *(tmp + 1) = req->vifr_fat_flow_src_prefix_l[i];
-                     printf(" AggrSrc %s/%d %d",
+                     if_printf(!json_set, " AggrSrc %s/%d %d",
                             inet_ntop(AF_INET6, ip6_ip, ip6_addr, INET6_ADDRSTRLEN),
                             req->vifr_fat_flow_src_prefix_mask[i],
                             req->vifr_fat_flow_src_aggregate_plen[i]);
@@ -728,7 +837,7 @@ list_get_print(vr_interface_req *req)
                      tmp = (uint64_t *)ip6_ip;
                      *tmp = req->vifr_fat_flow_dst_prefix_h[i];
                      *(tmp + 1) = req->vifr_fat_flow_dst_prefix_l[i];
-                     printf(" AggrDst %s/%d %d",
+                     if_printf(!json_set, " AggrDst %s/%d %d",
                             inet_ntop(AF_INET6, ip6_ip, ip6_addr, INET6_ADDRSTRLEN),
                             req->vifr_fat_flow_dst_prefix_mask[i],
                             req->vifr_fat_flow_dst_aggregate_plen[i]);
@@ -737,14 +846,14 @@ list_get_print(vr_interface_req *req)
                      tmp = (uint64_t *)ip6_ip;
                      *tmp = req->vifr_fat_flow_src_prefix_h[i];
                      *(tmp + 1) = req->vifr_fat_flow_src_prefix_l[i];
-                     printf(" AggrSrc %s/%d %d",
+                     if_printf(!json_set, " AggrSrc %s/%d %d",
                             inet_ntop(AF_INET6, ip6_ip, ip6_addr, INET6_ADDRSTRLEN),
                             req->vifr_fat_flow_src_prefix_mask[i],
                             req->vifr_fat_flow_src_aggregate_plen[i]);
                      tmp = (uint64_t *)ip6_ip;
                      *tmp = req->vifr_fat_flow_dst_prefix_h[i];
                      *(tmp + 1) = req->vifr_fat_flow_dst_prefix_l[i];
-                     printf(" AggrDst %s/%d %d",
+                     if_printf(!json_set, " AggrDst %s/%d %d",
                             inet_ntop(AF_INET6, ip6_ip, ip6_addr, INET6_ADDRSTRLEN),
                             req->vifr_fat_flow_dst_prefix_mask[i],
                             req->vifr_fat_flow_dst_aggregate_plen[i]);
@@ -753,38 +862,353 @@ list_get_print(vr_interface_req *req)
                      break;
             }
 
-            printf("\n");
+            if_printf(!json_set, "\n");
         }
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
     if (req->vifr_fat_flow_exclude_ip_list_size) {
         vr_interface_print_head_space();
-        printf("FatFlows IPv4 exclude prefix list:\n");
+        if_printf(!json_set, "FatFlows IPv4 exclude prefix list:\n");
         for (i = 0; i < req->vifr_fat_flow_exclude_ip_list_size; i++) {
              vr_interface_print_head_space();
-             printf("\t%s\n", inet_ntop(AF_INET, &req->vifr_fat_flow_exclude_ip_list[i], ip_addr, INET_ADDRSTRLEN));
+             if_printf(!json_set, "\t%s\n", inet_ntop(AF_INET, &req->vifr_fat_flow_exclude_ip_list[i], ip_addr, INET_ADDRSTRLEN));
         }
-        printf("\n");
+        if_printf(!json_set, "\n");
     }
     if (req->vifr_fat_flow_exclude_ip6_u_list_size) {
         vr_interface_print_head_space();
-        printf("FatFlows IPv6 exclude prefix list:\n");
+        if_printf(!json_set, "FatFlows IPv6 exclude prefix list:\n");
         for (i = 0; i < req->vifr_fat_flow_exclude_ip6_u_list_size; i++) {
              tmp = (uint64_t *)ip6_ip;
              *tmp = req->vifr_fat_flow_exclude_ip6_u_list[i];
              *(tmp + 1) = req->vifr_fat_flow_exclude_ip6_l_list[i];
              vr_interface_print_head_space();
-             printf("\t%s\n", inet_ntop(AF_INET6, ip6_ip, ip6_addr, INET6_ADDRSTRLEN));
+             if_printf(!json_set, "\t%s\n", inet_ntop(AF_INET6, ip6_ip, ip6_addr, INET6_ADDRSTRLEN));
         }
-        printf("\n");
+        if_printf(!json_set, "\n");
     } 
 
     if (get_set && req->vifr_flags & VIF_FLAG_SERVICE_IF) {
         vr_vrf_assign_dump = true;
         dump_pending = true;
-        printf("VRF table(vlan:vrf):\n");
+        if_printf(!json_set, "VRF table(vlan:vrf):\n");
         vr_ifindex = req->vifr_idx;
     }
+
+    return;
+}
+
+/*
+ * JSON counterpart of list_get_print(): builds a JSON object for the
+ * interface and adds it to the output. Must not print anything.
+ */
+static void
+list_get_json(vr_interface_req *req)
+{
+    char ip6_addr[INET6_ADDRSTRLEN], ip_addr[INET_ADDRSTRLEN],
+         name[50] = {0}, ip6_ip[16], json_buf[64];
+    uint16_t proto, port, port_data;
+    unsigned int i;
+    uint64_t *tmp;
+    uint8_t aggr_data;
+    uint32_t *ip;
+    json_object *json_if, *json_vlan = NULL, *json_vlan_s;
+    const char *json_info_key = NULL;
+    json_object *json_info = NULL;
+    json_object *json_speed = NULL, *json_duplex = NULL;
+    json_object *json_monitored = NULL, *json_mock = NULL;
+    json_object *json_obj, *json_arr, *json_rule;
+
+    json_if = json_object_new_object();
+
+    snprintf(json_buf, sizeof(json_buf), "vif%d/%d",
+            req->vifr_rid, req->vifr_idx);
+    json_object_object_add(json_if, "Interface",
+            json_object_new_string(json_buf));
+
+    /* First line: interface name and its source */
+    if (req->vifr_flags & VIF_FLAG_PMD) {
+        json_info_key = "PMD";
+        json_info = json_object_new_int(req->vifr_os_idx);
+    } else if (platform == DPDK_PLATFORM || platform == VTEST_PLATFORM) {
+        switch (req->vifr_type) {
+            case VIF_TYPE_PHYSICAL:
+                json_info_key = "PCI";
+                if (req->vifr_flags & VIF_FLAG_MOCK_DEVICE) {
+                    json_mock = json_object_new_boolean(1);
+                } else {
+                    snprintf(json_buf, sizeof(json_buf),
+                            "%.4" PRIx16 ":%.2" PRIx8 ":%.2" PRIx8 ".%" PRIx8,
+                            (uint16_t)(req->vifr_os_idx >> 16),
+                            (uint8_t)(req->vifr_os_idx >> 8) & 0xFF,
+                            (uint8_t)(req->vifr_os_idx >> 3) & 0x1F,
+                            (uint8_t)(req->vifr_os_idx & 0x7));
+                    json_info = json_object_new_string(json_buf);
+                }
+                break;
+
+            case VIF_TYPE_MONITORING:
+                json_info_key = "Monitoring";
+                json_info = json_new_string_or_null(req->vifr_name);
+                snprintf(json_buf, sizeof(json_buf), "vif%d/%d",
+                        req->vifr_rid, req->vifr_os_idx);
+                json_monitored = json_object_new_string(json_buf);
+                break;
+
+            default:
+                if (req->vifr_name) {
+                    json_info_key = vr_if_transport_string(req);
+                    json_info = json_object_new_string(req->vifr_name);
+                }
+                if (req->vifr_flags & VIF_FLAG_MOCK_DEVICE)
+                    json_mock = json_object_new_boolean(1);
+                break;
+        }
+    } else {
+        /* The OS index is always positive here; vifr_name is a fallback */
+        json_info_key = "OS";
+        if (req->vifr_os_idx > 0)
+            json_info = json_new_string_or_null(
+                    if_indextoname(req->vifr_os_idx, name));
+        else
+            json_info = json_new_string_or_null(req->vifr_name);
+    }
+
+    if ((req->vifr_type == VIF_TYPE_PHYSICAL) &&
+            (!(req->vifr_flags & VIF_FLAG_MOCK_DEVICE))) {
+        if (req->vifr_speed >= 0) {
+            json_speed = json_object_new_int(req->vifr_speed);
+            if (req->vifr_duplex >= 0)
+                json_duplex = json_object_new_int(req->vifr_duplex);
+        }
+    } else if (req->vifr_type == VIF_TYPE_VIRTUAL_VLAN) {
+        json_vlan = json_object_new_object();
+        json_vlan_s = json_object_new_array();
+        json_object_object_add(json_vlan, "o",
+                json_object_new_int(req->vifr_ovlan_id));
+        json_object_object_add(json_vlan, "i",
+                json_object_new_int(req->vifr_vlan_id));
+        json_object_object_add(json_vlan, "S", json_vlan_s);
+        if (req->vifr_src_mac_size && req->vifr_src_mac) {
+            for (i = 0; i < (req->vifr_src_mac_size / VR_ETHER_ALEN); i++) {
+                json_obj = json_object_new_object();
+                snprintf(json_buf, sizeof(json_buf), MAC_FORMAT,
+                        MAC_VALUE((uint8_t *)
+                            (req->vifr_src_mac + (i * VR_ETHER_ALEN))));
+                json_object_object_add(json_obj, "MAC",
+                        json_object_new_string(json_buf));
+                json_object_object_add(json_obj, "Bridge Index",
+                        json_object_new_int(req->vifr_bridge_idx[i]));
+                json_object_array_add(json_vlan_s, json_obj);
+            }
+        }
+    }
+
+    /*
+     * The interface name is keyed by its source, as in the text output:
+     * "OS": "eth0", "PMD": 0,
+     * "PCI": "0000:00:04.0", "Monitoring": "<name>", "Ethernet": "<name>"
+     */
+    if (json_info_key)
+        json_object_object_add(json_if, json_info_key, json_info);
+    /* Monitoring and Mock are printed only on DPDK and vtest platforms */
+    if (json_monitored)
+        json_object_object_add(json_if, "Monitored", json_monitored);
+    if (json_mock)
+        json_object_object_add(json_if, "Mock", json_mock);
+    json_object_object_add(json_if, "Speed", json_speed);
+    json_object_object_add(json_if, "Duplex", json_duplex);
+    json_object_object_add(json_if, "Vlan(o/i)(,S)", json_vlan);
+
+    if (req->vifr_parent_vif_idx >= 0) {
+        snprintf(json_buf, sizeof(json_buf), "vif0/%d",
+                req->vifr_parent_vif_idx);
+        json_object_object_add(json_if, "Parent",
+                json_object_new_string(json_buf));
+    } else {
+        json_object_object_add(json_if, "Parent", NULL);
+    }
+    json_object_object_add(json_if, "NH", (req->vifr_nh_id != 0) ?
+            json_object_new_int(req->vifr_nh_id) : NULL);
+
+    /* Type, addresses */
+    json_object_object_add(json_if, "Type",
+            json_object_new_string(vr_get_if_type_string(req->vifr_type)));
+    if (req->vifr_mac) {
+        snprintf(json_buf, sizeof(json_buf), MAC_FORMAT,
+                MAC_VALUE((uint8_t *)req->vifr_mac));
+        json_object_object_add(json_if, "HWaddr",
+                json_object_new_string(json_buf));
+    } else {
+        json_object_object_add(json_if, "HWaddr", NULL);
+    }
+    json_object_object_add(json_if, "IPaddr",
+            json_new_string_or_null(inet_ntop(AF_INET, &req->vifr_ip,
+                    ip_addr, INET_ADDRSTRLEN)));
+
+    if (req->vifr_ip6_u || req->vifr_ip6_l) {
+        tmp = (uint64_t *)ip6_ip;
+        *tmp = req->vifr_ip6_u;
+        *(tmp + 1) = req->vifr_ip6_l;
+        json_object_object_add(json_if, "IP6addr",
+                json_new_string_or_null(inet_ntop(AF_INET6, ip6_ip,
+                        ip6_addr, INET6_ADDRSTRLEN)));
+    } else {
+        json_object_object_add(json_if, "IP6addr", NULL);
+    }
+
+    /* Vrf, flags, references */
+    json_object_object_add(json_if, "Vrf",
+            json_object_new_int(req->vifr_vrf));
+    json_object_object_add(json_if, "Mcast Vrf",
+            json_object_new_int(req->vifr_mcast_vrf));
+    json_object_object_add(json_if, "Flags",
+            vr_if_flags_json(req->vifr_flags));
+    json_object_object_add(json_if, "QOS",
+            json_object_new_int(req->vifr_qos_map_index));
+    json_object_object_add(json_if, "Ref",
+            json_object_new_int(req->vifr_ref_cnt));
+    json_object_object_add(json_if, "Mirror index",
+            (req->vifr_flags & (VIF_FLAG_MIRROR_TX | VIF_FLAG_MIRROR_RX)) ?
+            json_object_new_int(req->vifr_mir_id) : NULL);
+
+    /* Counters */
+    json_object_object_add(json_if, "RX",
+            json_new_counters(req->vifr_ipackets, req->vifr_ibytes,
+                req->vifr_ierrors));
+    json_object_object_add(json_if, "TX",
+            json_new_counters(req->vifr_opackets, req->vifr_obytes,
+                req->vifr_oerrors));
+
+    if (req->vifr_isid || req->vifr_pbb_mac_size) {
+        json_object_object_add(json_if, "ISID",
+                json_object_new_int(req->vifr_isid));
+        if (req->vifr_pbb_mac) {
+            snprintf(json_buf, sizeof(json_buf), MAC_FORMAT,
+                    MAC_VALUE((uint8_t *)req->vifr_pbb_mac));
+            json_object_object_add(json_if, "Bmac",
+                    json_object_new_string(json_buf));
+        } else {
+            json_object_object_add(json_if, "Bmac", NULL);
+        }
+    } else {
+        json_object_object_add(json_if, "ISID", NULL);
+        json_object_object_add(json_if, "Bmac", NULL);
+    }
+
+    json_object_object_add(json_if, "Drops",
+            json_object_new_int64(req->vifr_dpackets));
+
+    /* Mirror metadata */
+    json_object_object_add(json_if, "Ingress Mirror Metadata",
+            json_new_mirror_md((int8_t *)req->vifr_in_mirror_md,
+                req->vifr_in_mirror_md_size));
+    json_object_object_add(json_if, "Egress Mirror Metadata",
+            json_new_mirror_md((int8_t *)req->vifr_out_mirror_md,
+                req->vifr_out_mirror_md_size));
+
+    /* FatFlow rules */
+    json_arr = json_object_new_array();
+    for (i = 0; i < req->vifr_fat_flow_protocol_port_size; i++) {
+        proto = VIF_FAT_FLOW_PROTOCOL(req->vifr_fat_flow_protocol_port[i]);
+        port = VIF_FAT_FLOW_PORT(req->vifr_fat_flow_protocol_port[i]);
+        port_data = VIF_FAT_FLOW_PORT_DATA(req->vifr_fat_flow_protocol_port[i]);
+        aggr_data = VIF_FAT_FLOW_PREFIX_AGGR_DATA(req->vifr_fat_flow_protocol_port[i]);
+        if (!proto) {
+            proto = port;
+            port = 0;
+        }
+
+        json_rule = json_object_new_object();
+        json_object_object_add(json_rule, "Protocol",
+                json_object_new_int(proto));
+        json_object_object_add(json_rule, "Port",
+                port ? json_object_new_int(port) : NULL);
+        if (port_data == VIF_FAT_FLOW_PORT_SIP_IGNORE)
+            json_object_object_add(json_rule, "Ignore",
+                    json_object_new_string("Sip"));
+        else if (port_data == VIF_FAT_FLOW_PORT_DIP_IGNORE)
+            json_object_object_add(json_rule, "Ignore",
+                    json_object_new_string("Dip"));
+        else
+            json_object_object_add(json_rule, "Ignore", NULL);
+
+        switch (aggr_data) {
+            case VR_AGGREGATE_SRC_IPV4:
+            case VR_AGGREGATE_SRC_DST_IPV4:
+                ip = (uint32_t *) &req->vifr_fat_flow_src_prefix_l[i];
+                json_add_fat_flow_aggr(json_rule, "AggrSrc", AF_INET, ip,
+                        req->vifr_fat_flow_src_prefix_mask[i],
+                        req->vifr_fat_flow_src_aggregate_plen[i]);
+                break;
+            case VR_AGGREGATE_SRC_IPV6:
+            case VR_AGGREGATE_SRC_DST_IPV6:
+                tmp = (uint64_t *)ip6_ip;
+                *tmp = req->vifr_fat_flow_src_prefix_h[i];
+                *(tmp + 1) = req->vifr_fat_flow_src_prefix_l[i];
+                json_add_fat_flow_aggr(json_rule, "AggrSrc", AF_INET6, ip6_ip,
+                        req->vifr_fat_flow_src_prefix_mask[i],
+                        req->vifr_fat_flow_src_aggregate_plen[i]);
+                break;
+            default:
+                json_object_object_add(json_rule, "AggrSrc", NULL);
+                break;
+        }
+
+        switch (aggr_data) {
+            case VR_AGGREGATE_DST_IPV4:
+            case VR_AGGREGATE_SRC_DST_IPV4:
+                ip = (uint32_t *) &req->vifr_fat_flow_dst_prefix_l[i];
+                json_add_fat_flow_aggr(json_rule, "AggrDst", AF_INET, ip,
+                        req->vifr_fat_flow_dst_prefix_mask[i],
+                        req->vifr_fat_flow_dst_aggregate_plen[i]);
+                break;
+            case VR_AGGREGATE_DST_IPV6:
+            case VR_AGGREGATE_SRC_DST_IPV6:
+                tmp = (uint64_t *)ip6_ip;
+                *tmp = req->vifr_fat_flow_dst_prefix_h[i];
+                *(tmp + 1) = req->vifr_fat_flow_dst_prefix_l[i];
+                json_add_fat_flow_aggr(json_rule, "AggrDst", AF_INET6, ip6_ip,
+                        req->vifr_fat_flow_dst_prefix_mask[i],
+                        req->vifr_fat_flow_dst_aggregate_plen[i]);
+                break;
+            default:
+                json_object_object_add(json_rule, "AggrDst", NULL);
+                break;
+        }
+
+        json_object_array_add(json_arr, json_rule);
+    }
+    json_object_object_add(json_if, "FatFlow rules", json_arr);
+
+    /* FatFlow exclude lists */
+    json_arr = json_object_new_array();
+    for (i = 0; i < req->vifr_fat_flow_exclude_ip_list_size; i++) {
+        json_object_array_add(json_arr,
+                json_new_string_or_null(inet_ntop(AF_INET,
+                        &req->vifr_fat_flow_exclude_ip_list[i],
+                        ip_addr, INET_ADDRSTRLEN)));
+    }
+    json_object_object_add(json_if, "FatFlows IPv4 exclude prefix list",
+            json_arr);
+
+    json_arr = json_object_new_array();
+    for (i = 0; i < req->vifr_fat_flow_exclude_ip6_u_list_size; i++) {
+        tmp = (uint64_t *)ip6_ip;
+        *tmp = req->vifr_fat_flow_exclude_ip6_u_list[i];
+        *(tmp + 1) = req->vifr_fat_flow_exclude_ip6_l_list[i];
+        json_object_array_add(json_arr,
+                json_new_string_or_null(inet_ntop(AF_INET6, ip6_ip,
+                        ip6_addr, INET6_ADDRSTRLEN)));
+    }
+    json_object_object_add(json_if, "FatFlows IPv6 exclude prefix list",
+            json_arr);
+
+    /* Filled later by vrf_assign_req_process() for service interfaces */
+    json_vrf_table = json_object_new_array();
+    json_object_object_add(json_if, "VRF table", json_vrf_table);
+
+    add_interface_to_json(json_if);
 
     return;
 }
@@ -928,17 +1352,17 @@ interface_req_process(void *s)
     if(req->h_op == SANDESH_OP_RESET) {
         if(req->vifr_idx == -1) {
             if(req->vifr_core != 0) {
-                printf("\nVif stats cleared successfully on core %d for all interfacess \n\n",
+                if_printf(!json_set, "\nVif stats cleared successfully on core %d for all interfacess \n\n",
                         req->vifr_core-1);
             } else {
-                printf("\nVif stats cleared successfully on all cores for all interfaces \n\n");
+                if_printf(!json_set, "\nVif stats cleared successfully on all cores for all interfaces \n\n");
             }
         } else {
             if(req->vifr_core != 0) {
-                printf("\nVif stats cleared successfully for %s on core %d \n\n",
+                if_printf(!json_set, "\nVif stats cleared successfully for %s on core %d \n\n",
                         req->vifr_name, req->vifr_core-1);
             } else {
-                printf("\nVif stats cleared successfully for %s on all cores \n\n",
+                if_printf(!json_set, "\nVif stats cleared successfully for %s on all cores \n\n",
                         req->vifr_name);
             }
         }
@@ -979,6 +1403,8 @@ interface_req_process(void *s)
         }
     }
     list_get_print(req);
+    if (json_set)
+        list_get_json(req);
     if (list_set){
 
         dump_marker = req->vifr_idx;
@@ -1157,12 +1583,15 @@ Usage()
     printf("\t   \t--policy, --vhost-phys, --dhcp-enable]\n");
     printf("\t   \t--vif <vif ID> --id <intf_id> --pmd --pci]\n");
     printf("\t   [--delete <intf_id>|<intf_name>]\n");
-    printf("\t   [--get <intf_id>][--kernel][--core <core number>][--rate] [--get-drop-stats]\n");
+    printf("\t   [--get <intf_id>][--kernel][--core <core number>][--rate] [--get-drop-stats] [--json]\n");
     printf("\t   [--set <intf_id> --vlan <vlan_id> --vrf <vrf_id>]\n");
-    printf("\t   [--list][--core <core number>][--rate]\n");
+    printf("\t   [--list|--dump][--core <core number>][--rate] [--json]\n");
     printf("\t   [--sock-dir <sock dir>]\n");
     printf("\t   [--clear][--id <intf_id>][--core <core_number>]\n");
     printf("\t   [--help]\n");
+    printf("\n");
+    printf("--json  Formats the output as a JSON\n");
+    printf("        (not available with --rate, on DPDK and vtest platforms)\n");
 
     exit(0);
 }
@@ -1175,6 +1604,8 @@ enum if_opt_index {
     RATE_OPT_INDEX,
     DROP_OPT_INDEX,
     LIST_OPT_INDEX,
+    DUMP_OPT_INDEX,
+    JSON_OPT_INDEX,
     VRF_OPT_INDEX,
     MAC_OPT_INDEX,
     DELETE_OPT_INDEX,
@@ -1205,6 +1636,9 @@ static struct option long_options[] = {
     [RATE_OPT_INDEX]        =   {"rate",        no_argument,        &rate_set,          1},
     [DROP_OPT_INDEX]        =   {"get-drop-stats",no_argument,      &drop_set,          1},
     [LIST_OPT_INDEX]        =   {"list",        no_argument,        &list_set,          1},
+    /* --dump is an alias of --list: getopt_long() returns 'b' for it */
+    [DUMP_OPT_INDEX]        =   {"dump",        no_argument,        NULL,               'b'},
+    [JSON_OPT_INDEX]        =   {"json",        no_argument,        &json_set,          1},
     [VRF_OPT_INDEX]         =   {"vrf",         required_argument,  &vrf_set,           1},
     [MAC_OPT_INDEX]         =   {"mac",         required_argument,  &mac_set,           1},
     [DELETE_OPT_INDEX]      =   {"delete",      required_argument,  &delete_set,        1},
@@ -1354,6 +1788,9 @@ parse_long_opts(int option_index, char *opt_arg)
             vr_op = SANDESH_OP_DUMP;
             break;
 
+        case JSON_OPT_INDEX:
+            break;
+
         case CORE_OPT_INDEX:
             core = (unsigned)strtol(opt_arg, NULL, 0);
             if (errno) {
@@ -1471,6 +1908,16 @@ validate_options(void)
      */
     if (sock_dir_set) {
         sum_opt -=1;
+    }
+
+    /*
+     * The same for json_set: --json only changes the output format,
+     * and it is valid only with --get or --list/--dump without --rate
+     */
+    if (json_set) {
+        sum_opt -= 1;
+        if (rate_set || !(get_set || list_set))
+            Usage();
     }
 
     if (!sum_opt || help_set)
@@ -1744,7 +2191,7 @@ main(int argc, char *argv[])
     parse_ini_file();
     platform = get_platform();
 
-    while ((opt = getopt_long(argc, argv, "ba:c:d:g:klm:t:T:v:p:C:DPi:s:",
+    while ((opt = getopt_long(argc, argv, "ba:c:d:g:jklm:t:T:v:p:C:DPi:s:",
                     long_options, &option_index)) >= 0) {
         switch (opt) {
             case 'a':
@@ -1765,6 +2212,10 @@ main(int argc, char *argv[])
             case 'g':
                 get_set = 1;
                 parse_long_opts(GET_OPT_INDEX, optarg);
+                break;
+
+            case 'j':
+                json_set = 1;
                 break;
 
             case 'k':
@@ -1849,11 +2300,32 @@ main(int argc, char *argv[])
         /* Reinit platform variable since platform is changed to vtest now */
         platform = get_platform();
     }
+
+    if (json_set &&
+            (platform == DPDK_PLATFORM || platform == VTEST_PLATFORM)) {
+        printf("JSON output is not supported on DPDK and vtest platforms\n");
+        exit(1);
+    }
+
     cl = vr_get_nl_client(sock_proto);
     if (!cl) {
         printf("Error registering NetLink client: %s (%d)\n",
                 strerror(errno), errno);
         exit(-ENOMEM);
+    }
+
+    if (json_set) {
+
+        json_root = json_object_new_object();
+        if (list_set) {
+            json_rows = json_object_new_array();
+            json_object_object_add(json_root, table_name, json_rows);
+        }
+
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
     }
     if (add_set) {
         /*

@@ -2,6 +2,7 @@
  *  mpls.c
  *
  *  Copyright (c) 2013 Juniper Networks, Inc. All rights reserved.
+ *  Copyright Contributors to the OpenSDN project
  */
 
 #include <stdio.h>
@@ -16,6 +17,8 @@
 
 #include <net/if.h>
 
+#include <json-c/json.h>
+
 #include "vr_types.h"
 #include "vr_mpls.h"
 #include "nl_util.h"
@@ -26,17 +29,57 @@ static struct nl_client *cl;
 static bool dump_pending = false;
 static int dump_marker = -1;
 
-static int create_set, delete_set, dump_set, sock_dir_set;
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
+
+static int create_set, delete_set, dump_set, sock_dir_set, json_set = 0;
 static int get_set, nh_set, label_set;
 static int help_set, cmd_set;
 static int mpls_label, mpls_op = -1, mpls_nh;
+
+const char *column_names [] = {"Label", "NextHop"};
+const char *table_name = "mpls";
+
+#define if_printf(cond,...) \
+    if (cond) { \
+        printf(__VA_ARGS__); \
+    }
+
+static void
+add_row_to_json(int label, int nhid)
+{
+    json_object *row = json_object_new_object();
+    json_object_object_add(row, column_names[0],
+                           json_object_new_int(label));
+    json_object_object_add(row, column_names[1],
+                           json_object_new_int(nhid));
+    if (get_set) {
+        json_object_object_add(json_root, table_name, row);
+    } else if (dump_set) {
+        json_object_array_add(json_rows, row);
+    }
+}
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
 
 static void
 mpls_req_process(void *s_req)
 {
    vr_mpls_req *req = (vr_mpls_req *)s_req;
 
-   printf("%8d    %6d\n", req->mr_label, req->mr_nhid);
+   if_printf(!json_set, "%8d    %6d\n", req->mr_label, req->mr_nhid);
+
+   if (json_set) {
+       add_row_to_json(req->mr_label, req->mr_nhid);
+   }
+
    if (mpls_op == SANDESH_OP_DUMP)
        dump_marker = req->mr_label;
 
@@ -107,7 +150,9 @@ enum opt_mpls_index {
     DELETE_OPT_INDEX,
     DUMP_OPT_INDEX,
     GET_OPT_INDEX,
+    JSON_OPT_INDEX,
     HELP_OPT_INDEX,
+    HELP_ADVANCED_OPT_INDEX,
     NEXTHOP_OPT_INDEX,
     SOCK_DIR_OPT_INDEX,
     MAX_OPT_INDEX
@@ -119,7 +164,9 @@ static struct option long_options[] = {
     [DELETE_OPT_INDEX]      =       {"delete",  required_argument,  &delete_set,    1},
     [DUMP_OPT_INDEX]        =       {"dump",    no_argument,        &dump_set,      1},
     [GET_OPT_INDEX]         =       {"get",     required_argument,  &get_set,       1},
+    [JSON_OPT_INDEX]        =       {"json",    no_argument,        &json_set,      1},
     [HELP_OPT_INDEX]        =       {"help",    no_argument,        &help_set,      1},
+    [HELP_ADVANCED_OPT_INDEX] =     {"help-advanced", no_argument, &cmd_set,     1},
     [NEXTHOP_OPT_INDEX]     =       {"nh",      required_argument,  &nh_set,        1},
     [SOCK_DIR_OPT_INDEX]    =       {"sock-dir",required_argument,  &sock_dir_set,  1},
     [MAX_OPT_INDEX]         =       { NULL,     0,                  0,              0},
@@ -141,15 +188,18 @@ usage_internal()
 static void
 Usage(void)
 {
-    printf("Usage:  mpls --dump\n");
-    printf("        mpls --get <label>\n");
+    printf("Usage:  mpls --dump [--json]\n");
+    printf("        mpls --get <label> [--json]\n");
     printf("        mpls --help\n");
+    printf("        mpls --help-advanced\n");
     printf("\n");
     printf("--dump  Dumps the mpls incoming label map\n");
     printf("--get   Dumps the entry corresponding to label <label>\n");
     printf("        in the label map\n");
     printf("--sock-dir <netlink sock dir>\n");
+    printf("--json  Formats the output as a JSON\n");
     printf("--help  Prints this help message\n");
+    printf("--help-advanced  Prints the options that modify the mpls incoming label map table\n");
 
     exit(1);
 }
@@ -160,6 +210,7 @@ parse_long_opts(int opt_index, char *opt_arg)
     errno = 0;
     switch (opt_index) {
     case COMMAND_OPT_INDEX:
+    case HELP_ADVANCED_OPT_INDEX:
         usage_internal();
         break;
 
@@ -186,6 +237,9 @@ parse_long_opts(int opt_index, char *opt_arg)
         mpls_label = strtoul(opt_arg, NULL, 0);
         if (errno)
             Usage();
+        break;
+
+    case JSON_OPT_INDEX:
         break;
 
     case HELP_OPT_INDEX:
@@ -238,7 +292,7 @@ int main(int argc, char *argv[])
 
     mpls_fill_nl_callbacks();
 
-    while ((opt = getopt_long(argc, argv, "bcdgn:l:s:",
+    while ((opt = getopt_long(argc, argv, "bcdgjn:l:s:",
                     long_options, &option_index)) >= 0) {
             switch (opt) {
             case 'c':
@@ -260,6 +314,10 @@ int main(int argc, char *argv[])
                     Usage();
                 get_set = 1;
                 mpls_op = SANDESH_OP_GET;
+                break;
+
+            case 'j':
+                json_set = 1;
                 break;
 
             case 'b':
@@ -298,9 +356,23 @@ int main(int argc, char *argv[])
     validate_options();
 
     if (mpls_op == SANDESH_OP_DUMP || mpls_op == SANDESH_OP_GET) {
-        printf("MPLS Input Label Map\n\n");
-        printf("   Label    NextHop\n");
-        printf("-------------------\n");
+        if_printf(!json_set, "MPLS Input Label Map\n\n");
+        if_printf(!json_set, "   %s    %s\n", column_names[0], column_names[1]);
+        if_printf(!json_set, "-------------------\n");
+    }
+
+    if (json_set) {
+
+        json_root = json_object_new_object();
+        if (dump_set) {
+            json_rows = json_object_new_array();
+            json_object_object_add(json_root, table_name, json_rows);
+        }
+
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
     }
 
     if (sock_dir_set) {
