@@ -4,6 +4,7 @@
  * Copyright (c) 2015, Juniper Networks, Inc.
  * Copyright Contributors to the OpenSDN project
  * All rights reserved
+ * Copyright Contributors to the OpenSDN project
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -16,6 +17,8 @@
 #include <inttypes.h>
 #include <fcntl.h>
 #include <time.h>
+#include <stddef.h>
+#include <string.h>
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -42,6 +45,8 @@
 #include "vr_bridge.h"
 #include "vr_mem.h"
 #include "ini_parser.h"
+
+#include <json-c/json.h>
 
 /* Suppress NetLink error messages */
 bool vr_ignore_nl_errors = false;
@@ -479,6 +484,100 @@ vr_send_set_ieee_ets(struct nl_client *cl, uint8_t *ifname,
     return nl_dcb_sendmsg(cl, DCB_CMD_IEEE_SET, NULL);
 }
 
+/*
+ * Drop statistics counters, in the order they are printed: the same table
+ * is used by the text (vr_print_drop_stats) and JSON (vr_drop_stats_json)
+ * output
+ */
+struct vr_drop_stat_desc {
+    const char *vdsd_name;
+    size_t vdsd_offset;
+};
+
+#define VR_DROP_STAT(name, field) \
+    { name, offsetof(vr_drop_stats_req, field) }
+
+static const struct vr_drop_stat_desc vr_drop_stats_desc[] = {
+    VR_DROP_STAT("Invalid IF",                     vds_invalid_if),
+    VR_DROP_STAT("Invalid ARP",                    vds_invalid_arp),
+    VR_DROP_STAT("Trap No IF",                     vds_trap_no_if),
+    VR_DROP_STAT("IF TX Discard",                  vds_interface_tx_discard),
+    VR_DROP_STAT("IF Drop",                        vds_interface_drop),
+    VR_DROP_STAT("IF RX Discard",                  vds_interface_rx_discard),
+    VR_DROP_STAT("Flow Unusable",                  vds_flow_unusable),
+    VR_DROP_STAT("Flow No Memory",                 vds_flow_no_memory),
+    VR_DROP_STAT("Flow Table Full",                vds_flow_table_full),
+    VR_DROP_STAT("Flow NAT no rflow",              vds_flow_nat_no_rflow),
+    VR_DROP_STAT("Flow Action Drop",               vds_flow_action_drop),
+    VR_DROP_STAT("Flow Action Invalid",            vds_flow_action_invalid),
+    VR_DROP_STAT("Flow Invalid Protocol",          vds_flow_invalid_protocol),
+    VR_DROP_STAT("Flow Queue Limit Exceeded",      vds_flow_queue_limit_exceeded),
+    VR_DROP_STAT("New Flow Drops",                 vds_drop_new_flow),
+    VR_DROP_STAT("Flow Unusable (Eviction)",       vds_flow_evict),
+    VR_DROP_STAT("Original Packet Trapped",        vds_trap_original),
+    VR_DROP_STAT("Discards",                       vds_discard),
+    VR_DROP_STAT("TTL Exceeded",                   vds_ttl_exceeded),
+    VR_DROP_STAT("Mcast Clone Fail",               vds_mcast_clone_fail),
+    VR_DROP_STAT("Invalid NH",                     vds_invalid_nh),
+    VR_DROP_STAT("Invalid Label",                  vds_invalid_label),
+    VR_DROP_STAT("Invalid Protocol",               vds_invalid_protocol),
+    VR_DROP_STAT("Etree Leaf to Leaf",             vds_leaf_to_leaf),
+    VR_DROP_STAT("Bmac/ISID Mismatch",             vds_bmac_isid_mismatch),
+    VR_DROP_STAT("Rewrite Fail",                   vds_rewrite_fail),
+    VR_DROP_STAT("Invalid Mcast Source",           vds_invalid_mcast_source),
+    VR_DROP_STAT("Packet Loop",                    vds_pkt_loop),
+    VR_DROP_STAT("Push Fails",                     vds_push),
+    VR_DROP_STAT("Pull Fails",                     vds_pull),
+    VR_DROP_STAT("Duplicate",                      vds_duplicated),
+    VR_DROP_STAT("Head Alloc Fails",               vds_head_alloc_fail),
+    VR_DROP_STAT("PCOW fails",                     vds_pcow_fail),
+    VR_DROP_STAT("Invalid Packets",                vds_invalid_packet),
+    VR_DROP_STAT("Misc",                           vds_misc),
+    VR_DROP_STAT("Nowhere to go",                  vds_nowhere_to_go),
+    VR_DROP_STAT("Checksum errors",                vds_cksum_err),
+    VR_DROP_STAT("No Fmd",                         vds_no_fmd),
+    VR_DROP_STAT("Invalid VNID",                   vds_invalid_vnid),
+    VR_DROP_STAT("Fragment errors",                vds_frag_err),
+    VR_DROP_STAT("Invalid Source",                 vds_invalid_source),
+    VR_DROP_STAT("Jumbo Mcast Pkt with DF Bit",    vds_mcast_df_bit),
+    VR_DROP_STAT("No L2 Route",                    vds_l2_no_route),
+    VR_DROP_STAT("Memory Failures",                vds_no_memory),
+    VR_DROP_STAT("Fragment Queueing Failures",     vds_fragment_queue_fail),
+    VR_DROP_STAT("No Encrypt Path Failures",       vds_no_crypt_path),
+    VR_DROP_STAT("Invalid HBS received packet",    vds_invalid_hbs_pkt),
+    VR_DROP_STAT("No Fragment Entries",            vds_no_frag_entry),
+    VR_DROP_STAT("ICMP errors",                    vds_icmp_error),
+    VR_DROP_STAT("Clone Failures",                 vds_clone_fail),
+    VR_DROP_STAT("Invalid underlay ECMP",          vds_invalid_underlay_ecmp),
+};
+
+/* Counters that are shown only on the DPDK platform */
+static const struct vr_drop_stat_desc vr_drop_stats_dpdk_desc[] = {
+    VR_DROP_STAT("VLAN fwd intf failed TX",        vds_vlan_fwd_tx),
+    VR_DROP_STAT("VLAN fwd intf failed enq",       vds_vlan_fwd_enq),
+};
+
+#define VR_DROP_STATS_DESC_SIZE(a)  (sizeof(a) / sizeof((a)[0]))
+
+static uint64_t
+vr_drop_stat_value(vr_drop_stats_req *stats, const struct vr_drop_stat_desc *desc)
+{
+    return *(int64_t *)((char *)stats + desc->vdsd_offset);
+}
+
+static void
+vr_print_drop_stats_desc(vr_drop_stats_req *stats,
+        const struct vr_drop_stat_desc *desc, unsigned int count)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        PRINT_DROP_STAT(desc[i].vdsd_name, vr_drop_stat_value(stats, &desc[i]));
+    }
+
+    return;
+}
+
 void
 vr_print_drop_stats(vr_drop_stats_req *stats, int core)
 {
@@ -490,64 +589,52 @@ vr_print_drop_stats(vr_drop_stats_req *stats, int core)
     if (stats->vds_pcpu_stats_failure_status)
        printf("Failed to maintain PerCPU stats for this interface\n\n");
 
-    PRINT_DROP_STAT("Invalid IF", stats->vds_invalid_if);
-    PRINT_DROP_STAT("Invalid ARP", stats->vds_invalid_arp);
-    PRINT_DROP_STAT("Trap No IF", stats->vds_trap_no_if);
-    PRINT_DROP_STAT("IF TX Discard", stats->vds_interface_tx_discard);
-    PRINT_DROP_STAT("IF Drop", stats->vds_interface_drop);
-    PRINT_DROP_STAT("IF RX Discard", stats->vds_interface_rx_discard);
-    PRINT_DROP_STAT("Flow Unusable", stats->vds_flow_unusable);
-    PRINT_DROP_STAT("Flow No Memory",stats->vds_flow_no_memory);
-    PRINT_DROP_STAT("Flow Table Full", stats->vds_flow_table_full);
-    PRINT_DROP_STAT("Flow NAT no rflow", stats->vds_flow_nat_no_rflow);
-    PRINT_DROP_STAT("Flow Action Drop", stats->vds_flow_action_drop);
-    PRINT_DROP_STAT("Flow Action Invalid", stats->vds_flow_action_invalid);
-    PRINT_DROP_STAT("Flow Invalid Protocol", stats->vds_flow_invalid_protocol);
-    PRINT_DROP_STAT("Flow Queue Limit Exceeded", stats->vds_flow_queue_limit_exceeded);
-    PRINT_DROP_STAT("New Flow Drops", stats->vds_drop_new_flow);
-    PRINT_DROP_STAT("Flow Unusable (Eviction)", stats->vds_flow_evict);
-    PRINT_DROP_STAT("Original Packet Trapped", stats->vds_trap_original);
-    PRINT_DROP_STAT("Discards", stats->vds_discard);
-    PRINT_DROP_STAT("TTL Exceeded", stats->vds_ttl_exceeded);
-    PRINT_DROP_STAT("Mcast Clone Fail", stats->vds_mcast_clone_fail);
-    PRINT_DROP_STAT("Invalid NH", stats->vds_invalid_nh);
-    PRINT_DROP_STAT("Invalid Label", stats->vds_invalid_label);
-    PRINT_DROP_STAT("Invalid Protocol", stats->vds_invalid_protocol);
-    PRINT_DROP_STAT("Etree Leaf to Leaf", stats->vds_leaf_to_leaf);
-    PRINT_DROP_STAT("Bmac/ISID Mismatch", stats->vds_bmac_isid_mismatch);
-    PRINT_DROP_STAT("Rewrite Fail", stats->vds_rewrite_fail);
-    PRINT_DROP_STAT("Invalid Mcast Source", stats->vds_invalid_mcast_source);
-    PRINT_DROP_STAT("Packet Loop", stats->vds_pkt_loop);
-    PRINT_DROP_STAT("Push Fails", stats->vds_push);
-    PRINT_DROP_STAT("Pull Fails", stats->vds_pull);
-    PRINT_DROP_STAT("Duplicate", stats->vds_duplicated);
-    PRINT_DROP_STAT("Head Alloc Fails", stats->vds_head_alloc_fail);
-    PRINT_DROP_STAT("PCOW fails", stats->vds_pcow_fail);
-    PRINT_DROP_STAT("Invalid Packets", stats->vds_invalid_packet);
-    PRINT_DROP_STAT("Misc", stats->vds_misc);
-    PRINT_DROP_STAT("Nowhere to go", stats->vds_nowhere_to_go);
-    PRINT_DROP_STAT("Checksum errors", stats->vds_cksum_err);
-    PRINT_DROP_STAT("No Fmd", stats->vds_no_fmd);
-    PRINT_DROP_STAT("Invalid VNID", stats->vds_invalid_vnid);
-    PRINT_DROP_STAT("Fragment errors", stats->vds_frag_err);
-    PRINT_DROP_STAT("Invalid Source", stats->vds_invalid_source);
-    PRINT_DROP_STAT("Jumbo Mcast Pkt with DF Bit", stats->vds_mcast_df_bit);
-    PRINT_DROP_STAT("No L2 Route", stats->vds_l2_no_route);
-    PRINT_DROP_STAT("Memory Failures", stats->vds_no_memory);
-    PRINT_DROP_STAT("Fragment Queueing Failures", stats->vds_fragment_queue_fail);
-    PRINT_DROP_STAT("No Encrypt Path Failures", stats->vds_no_crypt_path);
-    PRINT_DROP_STAT("Invalid HBS received packet", stats->vds_invalid_hbs_pkt);
-    PRINT_DROP_STAT("No Fragment Entries", stats->vds_no_frag_entry);
-    PRINT_DROP_STAT("ICMP errors", stats->vds_icmp_error);
-    PRINT_DROP_STAT("Clone Failures", stats->vds_clone_fail);
-    PRINT_DROP_STAT("Invalid underlay ECMP", stats->vds_invalid_underlay_ecmp);
+    vr_print_drop_stats_desc(stats, vr_drop_stats_desc,
+            VR_DROP_STATS_DESC_SIZE(vr_drop_stats_desc));
 
     if (platform == DPDK_PLATFORM)
     {
-        PRINT_DROP_STAT("VLAN fwd intf failed TX", stats->vds_vlan_fwd_tx);
-        PRINT_DROP_STAT("VLAN fwd intf failed enq", stats->vds_vlan_fwd_enq);
+        vr_print_drop_stats_desc(stats, vr_drop_stats_dpdk_desc,
+                VR_DROP_STATS_DESC_SIZE(vr_drop_stats_dpdk_desc));
     }
     return;
+}
+
+static void
+vr_drop_stats_desc_json(vr_drop_stats_req *stats,
+        const struct vr_drop_stat_desc *desc, unsigned int count,
+        json_object *json_stats)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        json_object_object_add(json_stats, desc[i].vdsd_name,
+                json_object_new_int64(vr_drop_stat_value(stats, &desc[i])));
+    }
+
+    return;
+}
+
+/*
+ * JSON counterpart of vr_print_drop_stats(): all the counters, zero ones
+ * included. Prints nothing.
+ */
+json_object *
+vr_drop_stats_json(vr_drop_stats_req *stats)
+{
+    json_object *json_stats = json_object_new_object();
+
+    json_object_object_add(json_stats, "PerCPU Stats Failure",
+            json_object_new_boolean(!!stats->vds_pcpu_stats_failure_status));
+
+    vr_drop_stats_desc_json(stats, vr_drop_stats_desc,
+            VR_DROP_STATS_DESC_SIZE(vr_drop_stats_desc), json_stats);
+
+    if (get_platform() == DPDK_PLATFORM)
+        vr_drop_stats_desc_json(stats, vr_drop_stats_dpdk_desc,
+                VR_DROP_STATS_DESC_SIZE(vr_drop_stats_dpdk_desc), json_stats);
+
+    return json_stats;
 }
 
 void
@@ -690,6 +777,41 @@ vr_pkt_droplog_rsn(unsigned short drop_reason)
     }
 
 }
+/*
+ * Whether record i of the drop log is shown: empty records are skipped,
+ * and so are records of another drop type when --show is given
+ */
+static bool
+vr_pkt_drop_log_shown(vr_pkt_drop_log_req *pkt_log, int i,
+        uint8_t show_pkt_drop_type)
+{
+    vr_pkt_drop_log_t *pkt_log_utils =
+        (vr_pkt_drop_log_t*)pkt_log->vdl_pkt_droplog_arr;
+
+    if (!pkt_log_utils[i].vp_type)
+        return false;
+
+    if ((show_pkt_drop_type != VP_DROP_MAX) &&
+        (show_pkt_drop_type != pkt_log_utils[i].drop_reason))
+        return false;
+
+    return true;
+}
+
+/* Number of drop log records carried by one message */
+static int
+vr_pkt_drop_log_count(vr_pkt_drop_log_req *pkt_log)
+{
+    /* When configured pkt buffer size is than MAX_ALLOWED_BUFFER_SIZE */
+    if(pkt_log->vdl_pkt_droplog_max_bufsz - pkt_log->vdl_log_idx  <
+            VR_PKT_DROPLOG_MAX_ALLOW_BUFSZ)
+    {
+        return pkt_log->vdl_pkt_droplog_max_bufsz - pkt_log->vdl_log_idx;
+    }
+
+    return VR_PKT_DROPLOG_MAX_ALLOW_BUFSZ;
+}
+
 void vr_print_pkt_drop_log_data(vr_pkt_drop_log_req *pkt_log, int i,
                                 uint8_t show_pkt_drop_type)
 {
@@ -704,11 +826,7 @@ void vr_print_pkt_drop_log_data(vr_pkt_drop_log_req *pkt_log, int i,
         FILE_MAP(string)
     };
 
-    if (!pkt_log_utils[i].vp_type)
-        return;
-
-    if ((show_pkt_drop_type != VP_DROP_MAX) &&
-        (show_pkt_drop_type != pkt_log_utils[i].drop_reason))
+    if (!vr_pkt_drop_log_shown(pkt_log, i, show_pkt_drop_type))
         return;
 
     if((pkt_log->vdl_log_idx+i < VR_PKT_DROP_LOG_MAX) &&
@@ -778,14 +896,7 @@ vr_print_pkt_drop_log(vr_pkt_drop_log_req *pkt_log, uint8_t show_pkt_drop_type)
     int i = 0, log_buffer_iter = 0;
     static bool vr_header_include = 0;
 
-    /* When configured pkt buffer size is than MAX_ALLOWED_BUFFER_SIZE */
-    if(pkt_log->vdl_pkt_droplog_max_bufsz - pkt_log->vdl_log_idx  <
-            VR_PKT_DROPLOG_MAX_ALLOW_BUFSZ)
-    {
-        log_buffer_iter = pkt_log->vdl_pkt_droplog_max_bufsz - pkt_log->vdl_log_idx;
-    }
-    else
-        log_buffer_iter = VR_PKT_DROPLOG_MAX_ALLOW_BUFSZ;
+    log_buffer_iter = vr_pkt_drop_log_count(pkt_log);
 
     for(i = 0; i < log_buffer_iter; i++)
         vr_print_pkt_drop_log_data(pkt_log, i, show_pkt_drop_type);
@@ -798,6 +909,129 @@ vr_print_pkt_drop_log(vr_pkt_drop_log_req *pkt_log, uint8_t show_pkt_drop_type)
     {
         vr_header_include = 0;
     }
+    return;
+}
+
+/* A drop log value that the text output prints only when it is non-zero */
+static json_object *
+json_new_nonzero_int_or_null(int64_t value)
+{
+    return value ? json_object_new_int64(value) : NULL;
+}
+
+/* JSON counterpart of vr_print_pkt_drop_log_data(): one record */
+static json_object *
+vr_pkt_drop_log_data_json(vr_pkt_drop_log_req *pkt_log, int i)
+{
+    int j, len;
+    char addr[INET6_ADDRSTRLEN], byte[4], local_time[64];
+    char *nl;
+    struct tm *ptr_time;
+    vr_pkt_drop_log_t *rec =
+        &((vr_pkt_drop_log_t *)pkt_log->vdl_pkt_droplog_arr)[i];
+    json_object *json_rec, *json_data;
+
+    /* String mapping for packet drop log */
+    char vr_pkt_droplog_str[][50] = {
+        FILE_MAP(string)
+    };
+
+    json_rec = json_object_new_object();
+
+    /* As in vr_print_pkt_drop_log_header(): core 0 is shown as core 1 */
+    json_object_object_add(json_rec, "Core", json_object_new_int(
+                (pkt_log->vdl_core == 0) ? 1 : pkt_log->vdl_core));
+    json_object_object_add(json_rec, "sl no",
+            json_object_new_int(pkt_log->vdl_log_idx + i));
+    json_object_object_add(json_rec, "Epoch Time",
+            json_object_new_int64((int64_t)rec->timestamp));
+
+    /* asctime() ends with a newline: it is not part of the value */
+    ptr_time = localtime(&rec->timestamp);
+    if (ptr_time) {
+        snprintf(local_time, sizeof(local_time), "%s", asctime(ptr_time));
+        if ((nl = strchr(local_time, '\n')))
+            *nl = '\0';
+        json_object_object_add(json_rec, "Local Time",
+                json_object_new_string(local_time));
+    } else {
+        json_object_object_add(json_rec, "Local Time", NULL);
+    }
+
+    json_object_object_add(json_rec, "Packet Type",
+            json_object_new_string(vr_pkt_vp_type_rsn(rec->vp_type)));
+    json_object_object_add(json_rec, "Drop reason", rec->drop_reason ?
+            json_object_new_string(vr_pkt_droplog_rsn(rec->drop_reason)) : NULL);
+    json_object_object_add(json_rec, "Vif idx",
+            json_new_nonzero_int_or_null(rec->vif_idx));
+    json_object_object_add(json_rec, "Nexthop id",
+            json_new_nonzero_int_or_null(rec->nh_id));
+
+    if (rec->vp_type == VP_TYPE_IP) {
+        json_object_object_add(json_rec, "Src IP",
+                json_object_new_string(inet_ntoa(rec->src.ipv4)));
+        json_object_object_add(json_rec, "Dst IP",
+                json_object_new_string(inet_ntoa(rec->dst.ipv4)));
+    } else if (rec->vp_type == VP_TYPE_IP6) {
+        inet_ntop(AF_INET6, &rec->src.ipv6, addr, INET6_ADDRSTRLEN);
+        json_object_object_add(json_rec, "Src IPv6", json_object_new_string(addr));
+        inet_ntop(AF_INET6, &rec->dst.ipv6, addr, INET6_ADDRSTRLEN);
+        json_object_object_add(json_rec, "Dst IPv6", json_object_new_string(addr));
+    } else {
+        json_object_object_add(json_rec, "Src IP", NULL);
+        json_object_object_add(json_rec, "Dst IP", NULL);
+    }
+
+    json_object_object_add(json_rec, "Source port",
+            json_new_nonzero_int_or_null(rec->sport));
+    json_object_object_add(json_rec, "Dest port",
+            json_new_nonzero_int_or_null(rec->dport));
+    json_object_object_add(json_rec, "file", rec->drop_loc.file ?
+            json_object_new_string(vr_pkt_droplog_str[rec->drop_loc.file]) : NULL);
+    json_object_object_add(json_rec, "line no",
+            json_object_new_int64(rec->drop_loc.line));
+    json_object_object_add(json_rec, "Packet Length",
+            json_new_nonzero_int_or_null(rec->pkt_len));
+
+    /* At most the first 100 bytes are kept, as in the text output */
+    json_data = json_object_new_array();
+    len = (rec->pkt_len > 100) ? 100 : rec->pkt_len;
+    for (j = 0; j < len; j++) {
+        snprintf(byte, sizeof(byte), "%02X", rec->pkt_header[j]);
+        json_object_array_add(json_data, json_object_new_string(byte));
+    }
+    json_object_object_add(json_rec, "Packet Data", json_data);
+
+    return json_rec;
+}
+
+/*
+ * JSON counterpart of vr_print_pkt_drop_log(): adds the records of one
+ * message to the "Pkt Drop Log" array of json_log and sets the number of
+ * CPUs. Prints nothing.
+ */
+void
+vr_pkt_drop_log_json(vr_pkt_drop_log_req *pkt_log, uint8_t show_pkt_drop_type,
+        json_object *json_log)
+{
+    int i, count;
+    json_object *json_records;
+
+    json_object_object_add(json_log, "Total No. of CPU's",
+            json_object_new_int(pkt_log->vdl_max_num_cores));
+
+    if (!json_object_object_get_ex(json_log, "Pkt Drop Log", &json_records)) {
+        json_records = json_object_new_array();
+        json_object_object_add(json_log, "Pkt Drop Log", json_records);
+    }
+
+    count = vr_pkt_drop_log_count(pkt_log);
+    for (i = 0; i < count; i++) {
+        if (vr_pkt_drop_log_shown(pkt_log, i, show_pkt_drop_type))
+            json_object_array_add(json_records,
+                    vr_pkt_drop_log_data_json(pkt_log, i));
+    }
+
     return;
 }
 

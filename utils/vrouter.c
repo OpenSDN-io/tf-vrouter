@@ -14,6 +14,7 @@
 #include <getopt.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <stddef.h>
 
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -25,6 +26,8 @@
 #include "vr_os.h"
 #include "ini_parser.h"
 #include "vrouter.h"
+
+#include <json-c/json.h>
 
 #define BUILD_VERSION_STRING    "\"build-version\":"
 #define BUILD_USER_STRING       "\"build-user\":"
@@ -58,6 +61,8 @@ enum opt_vrouter_index {
     SET_BURST_STEP_INDEX,
     SET_PRIORITY_TAGGING_INDEX,
     SET_PACKET_DUMP_INDEX,
+    DUMP_OPT_INDEX,
+    JSON_OPT_INDEX,
     MAX_OPT_INDEX
 };
 
@@ -129,6 +134,28 @@ static unsigned int priority_tagging = 0;
 static int packet_dump = -1;
 
 static int platform, vrouter_op = -1;
+
+static int json_set = 0;
+static json_object *json_root = NULL;
+const char *table_name = "vrouter";
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+static json_object *
+json_new_string_or_null(const char *str)
+{
+    return str ? json_object_new_string(str) : NULL;
+}
 
 static bool
 vrouter_read_op(void)
@@ -206,154 +233,285 @@ log_level_id_to_name(unsigned int id)
     return NULL;
 }
 
-void
-print_field(char *start, char *end)
+/*
+ * Returns (malloc'ed) the value that follows key in buildinfo, the way it
+ * used to be printed: leading spaces and quotes are skipped, the value ends
+ * at the next quote. NULL if there is no such key or value.
+ */
+static char *
+build_info_field(char *buildinfo, const char *key)
 {
+    char *start, *end, *value;
+    size_t len = 0;
+
+    end = buildinfo + strlen(buildinfo);
+
+    start = strstr(buildinfo, key);
+    if (!start)
+        return NULL;
+
+    start += strlen(key);
+    if (start >= end)
+        return NULL;
+
     while (((*start == ' ') || (*start == '"')) && (start < end))
         start++;
 
-    do {
-        printf("%c", *start++);
-    } while (*start != '"');
+    value = malloc(end - start + 1);
+    if (!value)
+        return NULL;
 
-    return;
+    do {
+        value[len++] = *start++;
+    } while ((start < end) && (*start != '"'));
+    value[len] = '\0';
+
+    return value;
+}
+
+static const char *
+build_version_label(void)
+{
+    return (platform != DPDK_PLATFORM) ? "vRouter module version" :
+        "vRouter/DPDK version";
 }
 
 void
 print_build_info(char *buildinfo)
 {
-    char *start, *end;
-
-    end = buildinfo + strlen(buildinfo);
+    char *version = NULL, *user = NULL, *host = NULL, *time = NULL;
 
     if (platform != DPDK_PLATFORM)
-        printf("vRouter module version      ");
+        if_printf(!json_set, "vRouter module version      ");
     else
-        printf("vRouter/DPDK version        ");
+        if_printf(!json_set, "vRouter/DPDK version        ");
 
-    start = strstr(buildinfo, BUILD_VERSION_STRING);
-    if (!start)
+    version = build_info_field(buildinfo, BUILD_VERSION_STRING);
+    if (!version)
         return;
 
-    start += strlen(BUILD_VERSION_STRING);
-    if (start >= end)
-        return;
+    if_printf(!json_set, " %s", version);
 
-    printf(" ");
-    print_field(start, end);
+    user = build_info_field(buildinfo, BUILD_USER_STRING);
+    if (!user)
+        goto free_fields;
 
-    start = strstr(buildinfo, BUILD_USER_STRING);
-    if (!start)
-        return;
+    if_printf(!json_set, " (Built by %s", user);
 
-    start += strlen(BUILD_USER_STRING);
-    if (start >= end)
-        return;
-
-    printf(" (Built by ");
-    print_field(start, end);
-
-    start = strstr(buildinfo, BUILD_HOST_NAME_STRING);
-    if (!start)
+    host = build_info_field(buildinfo, BUILD_HOST_NAME_STRING);
+    if (!host)
         goto close_string;
 
-    start += strlen(BUILD_HOST_NAME_STRING);
-    if (start >= end)
+    if_printf(!json_set, "@%s", host);
+
+    if_printf(!json_set, " on");
+    time = build_info_field(buildinfo, BUILD_TIME_STRING);
+    if (!time)
         goto close_string;
 
-    printf("@");
-    print_field(start, end);
-
-    printf(" on");
-    start = strstr(buildinfo, BUILD_TIME_STRING);
-    if (!start)
-        goto close_string;
-
-    start += strlen(BUILD_TIME_STRING);
-    if (start >= end)
-        goto close_string;
-
-    printf(" ");
-    print_field(start, end);
+    if_printf(!json_set, " %s", time);
 
 close_string:
-    printf(")\n\n");
+    if_printf(!json_set, ")\n\n");
+free_fields:
+    free(version);
+    free(user);
+    free(host);
+    free(time);
     return;
 }
+
+/* JSON counterpart of print_build_info(): missing fields are null */
+static void
+build_info_json(char *buildinfo, json_object *json_obj)
+{
+    char *version = NULL, *user = NULL, *host = NULL, *time = NULL;
+
+    if (buildinfo) {
+        version = build_info_field(buildinfo, BUILD_VERSION_STRING);
+        user = build_info_field(buildinfo, BUILD_USER_STRING);
+        host = build_info_field(buildinfo, BUILD_HOST_NAME_STRING);
+        time = build_info_field(buildinfo, BUILD_TIME_STRING);
+    }
+
+    json_object_object_add(json_obj, build_version_label(),
+            json_new_string_or_null(version));
+    json_object_object_add(json_obj, "Built by", json_new_string_or_null(user));
+    json_object_object_add(json_obj, "Build Host", json_new_string_or_null(host));
+    json_object_object_add(json_obj, "Build Time", json_new_string_or_null(time));
+
+    free(version);
+    free(user);
+    free(host);
+    free(time);
+    return;
+}
+
+/*
+ * vRouter parameters, in the order they are printed: the same table is used
+ * by the text (print_vrouter_parameters) and JSON (vrouter_parameters_json)
+ * output. The text of a field is its printf() format, the key is its label.
+ */
+enum vr_param_kind {
+    VR_PARAM_KIND_SECTION,
+    VR_PARAM_KIND_GROUP,
+    VR_PARAM_KIND_FIELD,
+    VR_PARAM_KIND_END,
+};
+
+enum vr_param_type {
+    VR_PARAM_I32,
+    VR_PARAM_U32,
+    VR_PARAM_BYTE,
+};
+
+struct vr_param_desc {
+    enum vr_param_kind vpd_kind;
+    const char *vpd_text;
+    const char *vpd_key;
+    size_t vpd_offset;
+    enum vr_param_type vpd_type;
+};
+
+#define VR_PARAM_SECTION(text, key) \
+    { VR_PARAM_KIND_SECTION, text, key, 0, VR_PARAM_I32 }
+#define VR_PARAM_GROUP(text, key) \
+    { VR_PARAM_KIND_GROUP, text, key, 0, VR_PARAM_I32 }
+#define VR_PARAM_FIELD(text, key, field, type) \
+    { VR_PARAM_KIND_FIELD, text, key, offsetof(vrouter_ops, field), type }
+#define VR_PARAM_END(text) \
+    { VR_PARAM_KIND_END, text, NULL, 0, VR_PARAM_I32 }
+
+static const struct vr_param_desc vr_params_desc[] = {
+    VR_PARAM_SECTION("Startup parameters\n", "Startup parameters"),
+    VR_PARAM_FIELD("    Interfaces limit                     %u\n", "Interfaces limit", vo_interfaces, VR_PARAM_I32),
+    VR_PARAM_FIELD("    VRF tables limit                     %u\n", "VRF tables limit", vo_vrfs, VR_PARAM_I32),
+    VR_PARAM_FIELD("    NextHops limit                       %u\n", "NextHops limit", vo_nexthops, VR_PARAM_I32),
+    VR_PARAM_FIELD("    MPLS Labels limit                    %u\n", "MPLS Labels limit", vo_mpls_labels, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Bridge Table limit                   %u\n", "Bridge Table limit", vo_bridge_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Bridge Table Overflow limit          %u\n", "Bridge Table Overflow limit", vo_oflow_bridge_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Flow Table limit                     %u\n", "Flow Table limit", vo_flow_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Flow Table overflow limit            %u\n", "Flow Table overflow limit", vo_oflow_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Mirror entries limit                 %u\n", "Mirror entries limit", vo_mirror_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Memory Allocation Checks             %u\n", "Memory Allocation Checks", vo_memory_alloc_checks, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Vif Bridge Table limit               %u\n", "Vif Bridge Table limit", vo_vif_bridge_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Vif Bridge Table Overflow limit      %u\n", "Vif Bridge Table Overflow limit", vo_vif_oflow_bridge_entries, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Vrouter pkt drop log buf size   \t  %u\n", "Vrouter pkt drop log buf size", vo_pkt_droplog_bufsz, VR_PARAM_I32),
+    VR_PARAM_FIELD("    En/Dis pkt drop debug log infra      %u\n", "En/Dis pkt drop debug log infra", vo_pkt_droplog_buf_en, VR_PARAM_BYTE),
+    VR_PARAM_END("\n"),
+    VR_PARAM_SECTION("Runtime parameters\n", "Runtime parameters"),
+    VR_PARAM_GROUP("  Performance tweaks\n", "Performance tweaks"),
+    VR_PARAM_FIELD("    GRO                                  %d\n", "GRO", vo_perfr, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Segmentation in software             %d\n", "Segmentation in software", vo_perfs, VR_PARAM_I32),
+    VR_PARAM_GROUP("  TCP MSS adjust settings\n", "TCP MSS adjust settings"),
+    VR_PARAM_FIELD("    TCP MSS on packets from VM           %d\n", "TCP MSS on packets from VM", vo_from_vm_mss_adj, VR_PARAM_I32),
+    VR_PARAM_FIELD("    TCP MSS on packet sent to VM         %d\n", "TCP MSS on packet sent to VM", vo_to_vm_mss_adj, VR_PARAM_I32),
+    VR_PARAM_GROUP("  RPS settings\n", "RPS settings"),
+    VR_PARAM_FIELD("    RPS after pulling inner hdr (perfr1) %d\n", "RPS after pulling inner hdr (perfr1)", vo_perfr1, VR_PARAM_I32),
+    VR_PARAM_FIELD("    RPS after GRO on pkt1 (perfr2)       %d\n", "RPS after GRO on pkt1 (perfr2)", vo_perfr2, VR_PARAM_I32),
+    VR_PARAM_FIELD("    RPS from phys rx handler (perfr3)    %d\n", "RPS from phys rx handler (perfr3)", vo_perfr3, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Pull inner header (faster version)   %d\n", "Pull inner header (faster version)", vo_perfp, VR_PARAM_I32),
+    VR_PARAM_FIELD("    CPU to send pkts to, if perfr1 set   %d\n", "CPU to send pkts to, if perfr1 set", vo_perfq1, VR_PARAM_I32),
+    VR_PARAM_FIELD("    CPU to send pkts to, if perfr2 set   %d\n", "CPU to send pkts to, if perfr2 set", vo_perfq2, VR_PARAM_I32),
+    VR_PARAM_FIELD("    CPU to send pkts to, if perfr3 set   %d\n", "CPU to send pkts to, if perfr3 set", vo_perfq3, VR_PARAM_I32),
+    VR_PARAM_GROUP("  Other settings\n", "Other settings"),
+    VR_PARAM_FIELD("    NIC cksum offload for outer UDP hdr  %d\n", "NIC cksum offload for outer UDP hdr", vo_udp_coff, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Flow hold limit:                     %u\n", "Flow hold limit", vo_flow_hold_limit, VR_PARAM_I32),
+    VR_PARAM_FIELD("    MPLS over UDP globally               %d\n", "MPLS over UDP globally", vo_mudp, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Used Flow entries                    %u\n", "Used Flow entries", vo_flow_used_entries, VR_PARAM_U32),
+    VR_PARAM_FIELD("    Used Over Flow entries               %u\n", "Used Over Flow entries", vo_flow_used_oentries, VR_PARAM_U32),
+    VR_PARAM_FIELD("    Used Bridge entries                  %u\n", "Used Bridge entries", vo_bridge_used_entries, VR_PARAM_U32),
+    VR_PARAM_FIELD("    Used Over Flow bridge entries        %u\n", "Used Over Flow bridge entries", vo_bridge_used_oentries, VR_PARAM_U32),
+    VR_PARAM_FIELD("    Burst Total Tokens                   %u\n", "Burst Total Tokens", vo_burst_tokens, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Burst Interval                       %u\n", "Burst Interval", vo_burst_interval, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Burst Step                           %u\n", "Burst Step", vo_burst_step, VR_PARAM_I32),
+    VR_PARAM_FIELD("    NIC Priority Tagging                 %u\n", "NIC Priority Tagging", vo_priority_tagging, VR_PARAM_U32),
+    VR_PARAM_FIELD("    Packet dump                          %u\n", "Packet dump", vo_packet_dump, VR_PARAM_I32),
+    VR_PARAM_FIELD("    Vrouter packet drop log enable       %u\n", "Vrouter packet drop log enable", vo_pkt_droplog_en, VR_PARAM_BYTE),
+    VR_PARAM_FIELD("    Vrouter Packet drop log minimum enable %u\n", "Vrouter Packet drop log minimum enable", vo_pkt_droplog_min_en, VR_PARAM_BYTE),
+    VR_PARAM_FIELD("    Unconditional closure of Flow on TCP RST   %u\n", "Unconditional closure of Flow on TCP RST", vo_uncond_close_flow_on_tcp_rst, VR_PARAM_BYTE),
+    VR_PARAM_END("\n"),
+};
+
+#define VR_PARAMS_DESC_SIZE \
+    (sizeof(vr_params_desc) / sizeof(vr_params_desc[0]))
 
 static void
 print_vrouter_parameters(vrouter_ops *req)
 {
-    printf("Startup parameters\n"
-        "    Interfaces limit                     %u\n"
-        "    VRF tables limit                     %u\n"
-        "    NextHops limit                       %u\n"
-        "    MPLS Labels limit                    %u\n"
-        "    Bridge Table limit                   %u\n"
-        "    Bridge Table Overflow limit          %u\n"
-        "    Flow Table limit                     %u\n"
-        "    Flow Table overflow limit            %u\n"
-        "    Mirror entries limit                 %u\n"
-        "    Memroy Allocation Checks             %u\n"
-        "    Vif Bridge Table limit               %u\n"
-        "    Vif Bridge Table Overflow limit      %u\n"
-        "    Vrouter pkt drop log buf size   	  %u\n"
-        "    En/Dis pkt drop debug log infra      %u\n"
-        "\n",
+    unsigned int i;
+    const struct vr_param_desc *desc;
+    char *field;
 
-        req->vo_interfaces, req->vo_vrfs, req->vo_nexthops,
-        req->vo_mpls_labels, req->vo_bridge_entries,
-        req->vo_oflow_bridge_entries, req->vo_flow_entries,
-        req->vo_oflow_entries, req->vo_mirror_entries,
-        req->vo_memory_alloc_checks, req->vo_vif_bridge_entries,
-	req->vo_vif_oflow_bridge_entries, req->vo_pkt_droplog_bufsz,
-        req->vo_pkt_droplog_buf_en
-    );
+    for (i = 0; i < VR_PARAMS_DESC_SIZE; i++) {
+        desc = &vr_params_desc[i];
+        if (desc->vpd_kind != VR_PARAM_KIND_FIELD) {
+            if_printf(!json_set, "%s", desc->vpd_text);
+            continue;
+        }
 
-    printf("Runtime parameters\n"
-        "  Performance tweaks\n"
-        "    GRO                                  %d\n"
-        "    Segmentation in software             %d\n"
-        "  TCP MSS adjust settings\n"
-        "    TCP MSS on packets from VM           %d\n"
-        "    TCP MSS on packet sent to VM         %d\n"
-        "  RPS settings\n"
-        "    RPS after pulling inner hdr (perfr1) %d\n"
-        "    RPS after GRO on pkt1 (perfr2)       %d\n"
-        "    RPS from phys rx handler (perfr3)    %d\n"
-        "    Pull inner header (faster version)   %d\n"
-        "    CPU to send pkts to, if perfr1 set   %d\n"
-        "    CPU to send pkts to, if perfr2 set   %d\n"
-        "    CPU to send pkts to, if perfr3 set   %d\n"
-        "  Other settings\n"
-        "    NIC cksum offload for outer UDP hdr  %d\n"
-        "    Flow hold limit:                     %u\n"
-        "    MPLS over UDP globally               %d\n"
-        "    Used Flow entries                    %u\n"
-        "    Used Over Flow entries               %u\n"
-        "    Used Bridge entries                  %u\n"
-        "    Used Over Flow bridge entries        %u\n"
-        "    Burst Total Tokens                   %u\n"
-        "    Burst Interval                       %u\n"
-        "    Burst Step                           %u\n"
-        "    NIC Priority Tagging                 %u\n"
-        "    Packet dump                          %u\n"
-	"    Vrouter packet drop log enable       %u\n"
-	"    Vrouter Packet drop log minimum enable %u\n"
-	"    Unconditional closure of Flow on TCP RST   %u\n"
-        "\n",
+        field = (char *)req + desc->vpd_offset;
+        switch (desc->vpd_type) {
+        case VR_PARAM_I32:
+            if_printf(!json_set, desc->vpd_text, *(int32_t *)field);
+            break;
+        case VR_PARAM_U32:
+            if_printf(!json_set, desc->vpd_text, *(uint32_t *)field);
+            break;
+        case VR_PARAM_BYTE:
+            if_printf(!json_set, desc->vpd_text, *(int8_t *)field);
+            break;
+        }
+    }
 
-        req->vo_perfr, req->vo_perfs,
-        req->vo_from_vm_mss_adj, req->vo_to_vm_mss_adj,
-        req->vo_perfr1, req->vo_perfr2, req->vo_perfr3, req->vo_perfp,
-        req->vo_perfq1, req->vo_perfq2, req->vo_perfq3,
-        req->vo_udp_coff, req->vo_flow_hold_limit, req->vo_mudp,
-        req->vo_flow_used_entries, req->vo_flow_used_oentries,
-        req->vo_bridge_used_entries, req->vo_bridge_used_oentries,
-        req->vo_burst_tokens, req->vo_burst_interval, req->vo_burst_step,
-        req->vo_priority_tagging, req->vo_packet_dump, req->vo_pkt_droplog_en,
-	req->vo_pkt_droplog_min_en, req->vo_uncond_close_flow_on_tcp_rst
-    );
+    return;
+}
+
+/* JSON counterpart of print_vrouter_parameters() */
+static void
+vrouter_parameters_json(vrouter_ops *req, json_object *json_obj)
+{
+    unsigned int i;
+    const struct vr_param_desc *desc;
+    char *field;
+    json_object *json_section = NULL, *json_group = NULL, *json_value = NULL;
+
+    for (i = 0; i < VR_PARAMS_DESC_SIZE; i++) {
+        desc = &vr_params_desc[i];
+        switch (desc->vpd_kind) {
+        case VR_PARAM_KIND_SECTION:
+            json_section = json_object_new_object();
+            json_object_object_add(json_obj, desc->vpd_key, json_section);
+            json_group = NULL;
+            break;
+
+        case VR_PARAM_KIND_GROUP:
+            json_group = json_object_new_object();
+            json_object_object_add(json_section, desc->vpd_key, json_group);
+            break;
+
+        case VR_PARAM_KIND_FIELD:
+            field = (char *)req + desc->vpd_offset;
+            switch (desc->vpd_type) {
+            case VR_PARAM_I32:
+                json_value = json_object_new_int(*(int32_t *)field);
+                break;
+            case VR_PARAM_U32:
+                json_value = json_object_new_int64(*(uint32_t *)field);
+                break;
+            case VR_PARAM_BYTE:
+                json_value = json_object_new_int(*(int8_t *)field);
+                break;
+            }
+            json_object_object_add(json_group ? json_group : json_section,
+                    desc->vpd_key, json_value);
+            break;
+
+        case VR_PARAM_KIND_END:
+            json_section = json_group = NULL;
+            break;
+        }
+    }
 
     return;
 }
@@ -366,11 +524,11 @@ print_log_level(vrouter_ops *req)
     if (platform != DPDK_PLATFORM)
         return;
 
-    printf("Current log level                        ");
+    if_printf(!json_set, "Current log level                        ");
     if (str != NULL)
-        printf("%s\n", str);
+        if_printf(!json_set, "%s\n", str);
     else
-        printf("UNKNOWN\n");
+        if_printf(!json_set, "UNKNOWN\n");
 
     return;
 }
@@ -383,16 +541,43 @@ print_enabled_log_types(vrouter_ops *req)
     if (platform != DPDK_PLATFORM)
         return;
 
-    printf("Enabled log types                        ");
+    if_printf(!json_set, "Enabled log types                        ");
     if (!req->vo_log_type_enable_size)
-        printf("none\n");
+        if_printf(!json_set, "none\n");
 
     for (i = 0; i < req->vo_log_type_enable_size; ++i) {
-        printf("%s ", log_type_id_to_name(req->vo_log_type_enable[i]));
+        if_printf(!json_set, "%s ", log_type_id_to_name(req->vo_log_type_enable[i]));
     }
 
-    printf("\n");
+    if_printf(!json_set, "\n");
     return;
+}
+
+/* JSON counterpart of print_log_level(): shown only on DPDK, null otherwise */
+static void
+log_level_json(vrouter_ops *req, json_object *json_obj)
+{
+    char *str = log_level_id_to_name(req->vo_log_level);
+
+    json_object_object_add(json_obj, "Current log level",
+            (platform != DPDK_PLATFORM) ? NULL :
+            json_object_new_string(str ? str : "UNKNOWN"));
+}
+
+/* JSON counterpart of print_enabled_log_types(): "none" is an empty list */
+static void
+enabled_log_types_json(vrouter_ops *req, json_object *json_obj)
+{
+    int i;
+    json_object *json_types = json_object_new_array();
+
+    if (platform == DPDK_PLATFORM) {
+        for (i = 0; i < req->vo_log_type_enable_size; ++i)
+            json_object_array_add(json_types, json_new_string_or_null(
+                        log_type_id_to_name(req->vo_log_type_enable[i])));
+    }
+
+    json_object_object_add(json_obj, "Enabled log types", json_types);
 }
 
 static void
@@ -414,6 +599,25 @@ _vrouter_ops_process(void *s_req)
 
         if (opt[GET_ENABLED_LOGS_INDEX])
             print_enabled_log_types(req);
+    }
+
+    if (json_set) {
+        json_object *json_vr = json_object_new_object();
+
+        if (opt[INFO_OPT_INDEX]) {
+            build_info_json(req->vo_build_info, json_vr);
+            vrouter_parameters_json(req, json_vr);
+            log_level_json(req, json_vr);
+            enabled_log_types_json(req, json_vr);
+        } else {
+            if (opt[GET_LOG_LEVEL_INDEX])
+                log_level_json(req, json_vr);
+
+            if (opt[GET_ENABLED_LOGS_INDEX])
+                enabled_log_types_json(req, json_vr);
+        }
+
+        json_object_object_add(json_root, table_name, json_vr);
     }
 
     return;
@@ -548,6 +752,13 @@ static struct option long_options[] = {
     [SET_PACKET_DUMP_INDEX] = {
         "packet-dump", required_argument, &opt[SET_PACKET_DUMP_INDEX], 1
     },
+    /* --dump is an alias of --info: it sets the same option */
+    [DUMP_OPT_INDEX] = {
+        "dump", no_argument, &opt[INFO_OPT_INDEX], 1
+    },
+    [JSON_OPT_INDEX] = {
+        "json", no_argument, &opt[JSON_OPT_INDEX], 1
+    },
     [MAX_OPT_INDEX] = {NULL, 0, 0, 0}
 };
 
@@ -557,8 +768,8 @@ Usage(void)
     switch (platform) {
     case DPDK_PLATFORM:
         printf("Usage:\n"
-               "vrouter ([--info] [--get-log-level] [--get-enabled-log-types]) |"
-               " --help\n"
+               "vrouter ([--info|--dump] [--get-log-level] [--get-enabled-log-types])"
+               " [--json] | --help\n"
                "vrouter ([--set-log-level <level>] [--enable-log-type <type>]...\n"
                "         [--disable-log-type <type>]...)\n"
                "vrouter ([--set-mudp <0|1>] [--from_vm_mss_adj <0|1>]...\n"
@@ -567,6 +778,9 @@ Usage(void)
                "         [--burst_step<int>]...)\n\n"
                "Options:\n"
                "--info Dumps information about vrouter\n"
+               "--dump Same as --info\n"
+               "--json Formats the output as a JSON (only with --info, --dump,\n"
+               "       --get-log-level and --get-enabled-log-types)\n"
                "--get-log-level Prints current log level\n"
                "--get-enabled-log-types Prints enabled log types\n"
                "--set-log-level <level> Sets logging level\n"
@@ -598,12 +812,14 @@ Usage(void)
 
     default:
         printf("Usage:\n"
-               "vrouter --info | --help\n"
+               "vrouter --info|--dump [--json] | --help\n"
                "vrouter ([--set-mudp <0|1>] [--from_vm_mss_adj <0|1>]...\n"
                "         [--flow_hold_limit <0|1>]...)\n"
                "vrouter ([--burst_tokens <int>>] [--burst_interval<int>]...\n"
                "         [--burst_step<int>]...)\n\n"
                "--info Dumps information about vrouter\n"
+               "--dump Same as --info\n"
+               "--json Formats the output as a JSON (only with --info and --dump)\n"
                "--perfr <0|1> Turn on|off GRO\n"
                "--perfs <0|1> Turn on|off segmentation in software\n"
                "--from_vm_mss_adj <0|1> Turn on|off TCP MSS on packets from VM\n"
@@ -682,7 +898,11 @@ parse_long_opts(int opt_index, char *opt_arg)
     errno = 0;
     switch (opt_index) {
     case INFO_OPT_INDEX:
+    case DUMP_OPT_INDEX:
         vrouter_op = SANDESH_OP_GET;
+        break;
+
+    case JSON_OPT_INDEX:
         break;
 
     case GET_LOG_LEVEL_INDEX:
@@ -946,6 +1166,19 @@ parse_long_opts(int opt_index, char *opt_arg)
     return;
 }
 
+/* main() has a local "opt" that hides the opt[] array */
+static void
+opt_json_set(void)
+{
+    opt[JSON_OPT_INDEX] = 1;
+}
+
+static bool
+opt_json_get(void)
+{
+    return opt[JSON_OPT_INDEX] != 0;
+}
+
 static void
 validate_options(void)
 {
@@ -953,6 +1186,10 @@ validate_options(void)
         printf("vrouter: Can not use both get AND set options together\n");
         Usage();
     }
+
+    /* --json is valid only with the get options */
+    if (json_set && (vrouter_op != SANDESH_OP_GET))
+        Usage();
 
     return;
 }
@@ -972,11 +1209,15 @@ main(int argc, char *argv[])
         Usage();
     }
 
-    while ((opt = getopt_long(argc, argv, "",
+    while ((opt = getopt_long(argc, argv, "j",
                     long_options, &option_index)) >= 0) {
         switch (opt) {
         case 0:
             parse_long_opts(option_index, optarg);
+            break;
+
+        case 'j':
+            opt_json_set();
             break;
 
         case '?':
@@ -986,8 +1227,18 @@ main(int argc, char *argv[])
         }
     }
 
+    if (opt_json_get())
+        json_set = 1;
 
     validate_options();
+
+    if (json_set) {
+        json_root = json_object_new_object();
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
+    }
 
     cl = vr_get_nl_client(VR_NETLINK_PROTO_DEFAULT);
     if (!cl) {

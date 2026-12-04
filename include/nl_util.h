@@ -322,6 +322,12 @@ extern int vr_send_info_dump(struct nl_client *cl, unsigned int router_id,
 extern void vr_print_drop_dbg_stats(vr_drop_stats_req *, int);
 extern void vr_print_pkt_drop_log_header(vr_pkt_drop_log_req *);
 extern void vr_print_pkt_drop_log(vr_pkt_drop_log_req *, uint8_t);
+
+/* JSON counterparts of the drop statistics printers (json-c) */
+struct json_object;
+extern struct json_object *vr_drop_stats_json(vr_drop_stats_req *);
+extern void vr_pkt_drop_log_json(vr_pkt_drop_log_req *, uint8_t,
+        struct json_object *);
 extern int vr_pkt_drop_log_request(struct nl_client *, unsigned int, unsigned int, int);
 
 extern int vr_send_qos_map_delete(struct nl_client *, unsigned int, unsigned int);

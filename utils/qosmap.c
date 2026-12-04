@@ -4,6 +4,7 @@
  * Copyright (c) 2016, Juniper Networks, Inc.
  * Copyright Contributors to the OpenSDN project
  * All rights reserved
+ * Copyright Contributors to the OpenSDN project
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdbool.h>
+#include <stdarg.h>
 
 #include <sys/types.h>
 #include <sys/time.h>
@@ -34,6 +36,8 @@
 #if defined(__linux__)
 #include <netinet/ether.h>
 #endif
+
+#include <json-c/json.h>
 
 #include "vr_types.h"
 #include "vr_qos.h"
@@ -67,67 +71,167 @@ static uint8_t ifname[IFNAMSIZ];
 struct priority priority_map;
 struct nl_client *cl;
 
+static int json_set = 0;
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+static json_object *
+json_new_string_or_null(const char *str)
+{
+    return str ? json_object_new_string(str) : NULL;
+}
+
+/* In the JSON output, the messages about a failure go to "Error" */
+static void
+json_add_error(const char *fmt, ...)
+{
+    char msg[256];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    json_object_object_add(json_root, "Error", json_object_new_string(msg));
+}
+
+/* Puts one map (FC or QoS) into the JSON output: an object for --get-*,
+ * an array element for --dump-* */
+static void
+qos_add_to_json(const char *table_name, json_object *json_obj)
+{
+    if (json_rows)
+        json_object_array_add(json_rows, json_obj);
+    else
+        json_object_object_add(json_root, table_name, json_obj);
+}
+
+static const char *
+dcbx_mode_str(void)
+{
+    if (dcbx_mode & DCB_CAP_DCBX_VER_IEEE)
+        return "IEEE";
+    else if (dcbx_mode & DCB_CAP_DCBX_VER_CEE)
+        return "CEE";
+
+    return "Unknown DCBX mode";
+}
+
+/* {"<prefix>0": values[0], "<prefix>1": values[1], ...} */
+static json_object *
+json_new_indexed_values(const char *prefix, uint8_t *values, unsigned int count)
+{
+    unsigned int i;
+    char key[16];
+    json_object *json_obj = json_object_new_object();
+
+    for (i = 0; i < count; i++) {
+        snprintf(key, sizeof(key), "%s%u", prefix, i);
+        json_object_object_add(json_obj, key, json_object_new_int(values[i]));
+    }
+
+    return json_obj;
+}
+
 static void
 dump_priority(void)
 {
     unsigned int i;
     unsigned char ifname[IF_NAMESIZE];
-    uint8_t *dcbx_str;
+    const char *dcbx_str;
 
-    printf("Priority Operation\n");
-    printf("Interface:                  %5s\n", if_indextoname(if_index, ifname));
-    if (dcbx_mode & DCB_CAP_DCBX_VER_IEEE) {
-        dcbx_str = "IEEE";
-    } else if (dcbx_mode & DCB_CAP_DCBX_VER_CEE) {
-        dcbx_str = "CEE";
-    } else {
-        dcbx_str = "Unknown DCBX mode";
-    }
+    if_printf(!json_set, "Priority Operation\n");
+    if_printf(!json_set, "Interface:                  %5s\n", if_indextoname(if_index, ifname));
+    dcbx_str = dcbx_mode_str();
 
-    printf("DCBX:                       %5s\n", dcbx_str);
-    printf("DCB State:                  %5s\n", dcb_enable ? "Enabled" : "Disabled");
+    if_printf(!json_set, "DCBX:                       %5s\n", dcbx_str);
+    if_printf(!json_set, "DCB State:                  %5s\n", dcb_enable ? "Enabled" : "Disabled");
 
-    printf("\n");
-    printf("                            ");
+    if_printf(!json_set, "\n");
+    if_printf(!json_set, "                            ");
     for (i = 0; i < NUM_TC; i++) {
-        printf("   P%u", i);
+        if_printf(!json_set, "   P%u", i);
     }
-    printf("\n");
-    printf("Traffic Class:              ");
+    if_printf(!json_set, "\n");
+    if_printf(!json_set, "Traffic Class:              ");
     for (i = 0; i < NUM_TC; i++) {
-        printf("%5u", priority_map.prio_to_tc[i]);
+        if_printf(!json_set, "%5u", priority_map.prio_to_tc[i]);
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 
-    printf("\n");
-    printf("                            ");
+    if_printf(!json_set, "\n");
+    if_printf(!json_set, "                            ");
     for (i = 0; i < NUM_TC; i++) {
-        printf("  TC%u", i);
+        if_printf(!json_set, "  TC%u", i);
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 
-    printf("Priority Group:             ");
+    if_printf(!json_set, "Priority Group:             ");
     for (i = 0; i < NUM_PG; i++) {
-        printf("%5u", priority_map.tc_to_group[i]);
+        if_printf(!json_set, "%5u", priority_map.tc_to_group[i]);
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
 
-    printf("\n");
-    printf("                            ");
+    if_printf(!json_set, "\n");
+    if_printf(!json_set, "                            ");
     for (i = 0; i < NUM_PG; i++) {
-        printf("  PG%u", i);
+        if_printf(!json_set, "  PG%u", i);
     }
-    printf("\n");
-    printf("Priority Group Bandwidth:   ");
+    if_printf(!json_set, "\n");
+    if_printf(!json_set, "Priority Group Bandwidth:   ");
     for (i = 0; i < NUM_PG; i++) {
-        printf("%5u", priority_map.prio_group_bw[i]);
+        if_printf(!json_set, "%5u", priority_map.prio_group_bw[i]);
     }
-    printf("\n");
-    printf("Strictness:                 ");
+    if_printf(!json_set, "\n");
+    if_printf(!json_set, "Strictness:                 ");
     for (i = 0; i < NUM_TC; i++) {
-        printf("%5u", (priority_map.tc_strictness & (1 << i)) ? 1 : 0);
+        if_printf(!json_set, "%5u", (priority_map.tc_strictness & (1 << i)) ? 1 : 0);
     }
-    printf("\n");
+    if_printf(!json_set, "\n");
+
+    return;
+}
+
+/* JSON counterpart of dump_priority() */
+static void
+dump_priority_json(void)
+{
+    unsigned int i;
+    unsigned char ifname[IF_NAMESIZE];
+    uint8_t strictness[NUM_TC];
+    json_object *json_prio = json_object_new_object();
+
+    for (i = 0; i < NUM_TC; i++)
+        strictness[i] = (priority_map.tc_strictness & (1 << i)) ? 1 : 0;
+
+    json_object_object_add(json_prio, "Interface",
+            json_new_string_or_null(if_indextoname(if_index, ifname)));
+    json_object_object_add(json_prio, "DCBX",
+            json_object_new_string(dcbx_mode_str()));
+    json_object_object_add(json_prio, "DCB State",
+            json_object_new_string(dcb_enable ? "Enabled" : "Disabled"));
+    json_object_object_add(json_prio, "Traffic Class",
+            json_new_indexed_values("P", priority_map.prio_to_tc, NUM_TC));
+    json_object_object_add(json_prio, "Priority Group",
+            json_new_indexed_values("TC", priority_map.tc_to_group, NUM_PG));
+    json_object_object_add(json_prio, "Priority Group Bandwidth",
+            json_new_indexed_values("PG", priority_map.prio_group_bw, NUM_PG));
+    json_object_object_add(json_prio, "Strictness",
+            json_new_indexed_values("TC", strictness, NUM_TC));
+
+    json_object_object_add(json_root, "Priority Operation", json_prio);
 
     return;
 }
@@ -139,14 +243,37 @@ fc_map_req_process(void *s)
     vr_fc_map_req *req = (vr_fc_map_req *)s;
 
     if (marker == -1) {
-        printf("Forwarding Class Map %d\n", req->fmr_rid);
-        printf(" FC            DSCP  EXP  .1p    Queue\n");
+        if (json_set)
+            json_object_object_add(json_root, "Forwarding Class Map",
+                    json_object_new_int(req->fmr_rid));
+        if_printf(!json_set, "Forwarding Class Map %d\n", req->fmr_rid);
+        if_printf(!json_set, " FC            DSCP  EXP  .1p    Queue\n");
     }
 
     for (i = 0; i < req->fmr_id_size; i++) {
-        printf("%3u        %8u  %3u  %3u %8u\n",
+        if_printf(!json_set, "%3u        %8u  %3u  %3u %8u\n",
                 req->fmr_id[i], req->fmr_dscp[i], req->fmr_mpls_qos[i],
                 req->fmr_dotonep[i], req->fmr_queue_id[i]);
+    }
+
+    if (json_set) {
+        json_object *json_fc;
+        unsigned int j;
+
+        for (j = 0; j < req->fmr_id_size; j++) {
+            json_fc = json_object_new_object();
+            json_object_object_add(json_fc, "FC",
+                    json_object_new_int(req->fmr_id[j]));
+            json_object_object_add(json_fc, "DSCP",
+                    json_object_new_int(req->fmr_dscp[j]));
+            json_object_object_add(json_fc, "EXP",
+                    json_object_new_int(req->fmr_mpls_qos[j]));
+            json_object_object_add(json_fc, ".1p",
+                    json_object_new_int(req->fmr_dotonep[j]));
+            json_object_object_add(json_fc, "Queue",
+                    json_object_new_int(req->fmr_queue_id[j]));
+            qos_add_to_json("fc", json_fc);
+        }
     }
 
     if (i > 0) {
@@ -156,45 +283,82 @@ fc_map_req_process(void *s)
     return;
 }
 
+/* One "<header>  FC" section of a QoS map: only the mapped entries */
+static void
+qos_map_print_section(const char *header, int8_t *values, int8_t *fc_ids,
+        unsigned int size)
+{
+    unsigned int i;
+
+    if (!size)
+        return;
+
+    if_printf(!json_set, "%s", header);
+    for (i = 0; i < size; i++) {
+        if (fc_ids[i])
+            if_printf(!json_set, "%8u        %8u\n", values[i], fc_ids[i]);
+    }
+    if_printf(!json_set, "\n");
+
+    return;
+}
+
+/* JSON counterpart of qos_map_print_section() */
+static json_object *
+qos_map_section_json(const char *key, int8_t *values, int8_t *fc_ids,
+        unsigned int size)
+{
+    unsigned int i;
+    json_object *json_entry, *json_section = json_object_new_array();
+
+    for (i = 0; i < size; i++) {
+        if (!fc_ids[i])
+            continue;
+
+        json_entry = json_object_new_object();
+        json_object_object_add(json_entry, key,
+                json_object_new_int(values[i]));
+        json_object_object_add(json_entry, "FC",
+                json_object_new_int(fc_ids[i]));
+        json_object_array_add(json_section, json_entry);
+    }
+
+    return json_section;
+}
+
 static void
 qos_map_req_process(void *s)
 {
-    unsigned int i;
     vr_qos_map_req *req = (vr_qos_map_req *)s;
+    json_object *json_qos;
 
-    printf("QOS Map %d/%d\n", req->qmr_rid, req->qmr_id);
-    if (req->qmr_dscp_size) {
-        printf("    DSCP              FC\n");
-        for (i = 0; i < req->qmr_dscp_size; i++) {
-            if (req->qmr_dscp_fc_id[i])
-                printf("%8u        %8u\n", req->qmr_dscp[i],
-                        req->qmr_dscp_fc_id[i]);
-        }
-        printf("\n");
-    }
+    if_printf(!json_set, "QOS Map %d/%d\n", req->qmr_rid, req->qmr_id);
+    qos_map_print_section("    DSCP              FC\n", req->qmr_dscp,
+            req->qmr_dscp_fc_id, req->qmr_dscp_size);
+    qos_map_print_section("     EXP              FC\n", req->qmr_mpls_qos,
+            req->qmr_mpls_qos_fc_id, req->qmr_mpls_qos_size);
+    qos_map_print_section(" DOTONEP              FC\n", req->qmr_dotonep,
+            req->qmr_dotonep_fc_id, req->qmr_dotonep_size);
 
-    if (req->qmr_mpls_qos_size) {
-        printf("     EXP              FC\n");
-        for (i = 0; i < req->qmr_mpls_qos_size; i++) {
-            if (req->qmr_mpls_qos_fc_id[i])
-                printf("%8u        %8u\n", req->qmr_mpls_qos[i],
-                        req->qmr_mpls_qos_fc_id[i]);
-        }
-        printf("\n");
-    }
-
-    if (req->qmr_dotonep_size) {
-        printf(" DOTONEP              FC\n");
-        for (i = 0; i < req->qmr_dotonep_size; i++) {
-            if (req->qmr_dotonep_fc_id[i])
-                printf("%8u        %8u\n", req->qmr_dotonep[i],
-                        req->qmr_dotonep_fc_id[i]);
-        }
-        printf("\n");
-    }
-
-    printf("\n");
+    if_printf(!json_set, "\n");
     marker = req->qmr_id;
+
+    if (json_set) {
+        json_qos = json_object_new_object();
+        json_object_object_add(json_qos, "Rid", json_object_new_int(req->qmr_rid));
+        json_object_object_add(json_qos, "Id", json_object_new_int(req->qmr_id));
+        json_object_object_add(json_qos, "DSCP",
+                qos_map_section_json("DSCP", req->qmr_dscp,
+                    req->qmr_dscp_fc_id, req->qmr_dscp_size));
+        json_object_object_add(json_qos, "EXP",
+                qos_map_section_json("EXP", req->qmr_mpls_qos,
+                    req->qmr_mpls_qos_fc_id, req->qmr_mpls_qos_size));
+        json_object_object_add(json_qos, "DOTONEP",
+                qos_map_section_json("DOTONEP", req->qmr_dotonep,
+                    req->qmr_dotonep_fc_id, req->qmr_dotonep_size));
+        qos_add_to_json("qos", json_qos);
+    }
+
     return;
 }
 
@@ -275,7 +439,9 @@ interface_queue_get(void)
 
     ret = vr_send_get_dcbx(cl, ifname);
     if (ret < 0) {
-        printf("vRouter: GET of DCBX mode failed\n");
+        if_printf(!json_set, "vRouter: GET of DCBX mode failed\n");
+        if (json_set)
+            json_add_error("vRouter: GET of DCBX mode failed");
         return ret;
     }
     dcbx_mode = ret;
@@ -283,7 +449,9 @@ interface_queue_get(void)
     if (dcbx_mode & DCB_CAP_DCBX_VER_CEE) {
         ret = vr_send_get_dcb_state(cl, ifname);
         if (ret < 0) {
-            printf("vRouter: GET of DCB state failed\n");
+            if_printf(!json_set, "vRouter: GET of DCB state failed\n");
+            if (json_set)
+                json_add_error("vRouter: GET of DCB state failed");
             return ret;
         }
 
@@ -294,16 +462,22 @@ interface_queue_get(void)
     } else if (dcbx_mode & DCB_CAP_DCBX_VER_IEEE) {
         ret = vr_send_get_ieee_ets(cl, ifname, &priority_map);
     } else {
-        printf("vRouter: Unknown DCBX mode %x\n", dcbx_mode);
+        if_printf(!json_set, "vRouter: Unknown DCBX mode %x\n", dcbx_mode);
+        if (json_set)
+            json_add_error("vRouter: Unknown DCBX mode %x", dcbx_mode);
         return 0;
     }
 
     if (ret < 0) {
-        printf("GET Priority Config failed on interface %s\n", ifname);
+        if_printf(!json_set, "GET Priority Config failed on interface %s\n", ifname);
+        if (json_set)
+            json_add_error("GET Priority Config failed on interface %s", ifname);
         return ret;
     }
 
     dump_priority();
+    if (json_set)
+        dump_priority_json();
 
     return 0;
 }
@@ -378,6 +552,7 @@ enum opt_qos_index {
     STRICT_OPT_INDEX,
     TC_OPT_INDEX,
     HELP_OPT_INDEX,
+    JSON_OPT_INDEX,
     MAX_OPT_INDEX
 };
 
@@ -525,6 +700,7 @@ static struct option long_options[] = {
     [STRICT_OPT_INDEX]              = {"strict",        required_argument,  &strict_set,        1},
     [TC_OPT_INDEX]                  = {"tc",            required_argument,  &tc_set,            1},
     [HELP_OPT_INDEX]                = {"help",          no_argument,        &help_set,          1},
+    [JSON_OPT_INDEX]                = {"json",          no_argument,        &json_set,          1},
     [MAX_OPT_INDEX]                 = { NULL,           0,                  0,                  0}
 };
 
@@ -541,6 +717,9 @@ Usage(void)
     printf("       --dump-fc\n");
     printf("       --dump-qos\n");
     printf("       --delete-qos <index>\n");
+    printf("\n");
+    printf("--json Formats the output as a JSON (only with --get-fc, --get-qos,\n");
+    printf("       --get-queue, --dump-fc and --dump-qos)\n");
 
     exit(EINVAL);
 
@@ -707,6 +886,7 @@ parse_long_opts(int opt_index, char *opt_arg)
 
     case DUMP_FC_OPT_INDEX:
     case DUMP_QOS_MAP_OPT_INDEX:
+    case JSON_OPT_INDEX:
         break;
 
     case PRIORITY_GROUP_OPT_INDEX:
@@ -789,11 +969,15 @@ main(int argc, char *argv[])
 
     qosmap_fill_nl_callbacks();
 
-    while ((opt = getopt_long(argc, argv, "", long_options,
+    while ((opt = getopt_long(argc, argv, "j", long_options,
                     &option_index)) >= 0) {
         switch (opt) {
         case 0:
             parse_long_opts(option_index, optarg);
+            break;
+
+        case 'j':
+            json_set = 1;
             break;
 
         default:
@@ -801,7 +985,25 @@ main(int argc, char *argv[])
         }
     }
 
+    /* --json is valid only with the get and dump options */
+    if (json_set && !(get_fc_set || get_qos_set || get_queue_set ||
+                dump_fc_set || dump_qos_set))
+        Usage();
+
     validate_options();
+
+    if (json_set) {
+        json_root = json_object_new_object();
+        if (dump_fc_set || dump_qos_set) {
+            json_rows = json_object_new_array();
+            json_object_object_add(json_root, dump_fc_set ? "fc" : "qos",
+                    json_rows);
+        }
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
+    }
 
     if (set_queue_set || get_queue_set) {
         sock_proto = NETLINK_ROUTE;

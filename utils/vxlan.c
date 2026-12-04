@@ -17,6 +17,8 @@
 #include <sys/types.h>
 #include <net/if.h>
 
+#include <json-c/json.h>
+
 #include "vr_os.h"
 #include "vr_types.h"
 #include "vr_vxlan.h"
@@ -29,20 +31,58 @@ unsigned int dump_marker= 0;
 
 static int vxlan_vnid;
 static int vxlan_nh;
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
 
-static int create_set, delete_set, dump_set, sock_dir_set;
+static int create_set, delete_set, dump_set, sock_dir_set, json_set = 0;
 static int get_set, nh_set, vnid_set;
 static int help_set, cmd_set;
 static int vxlan_op = -1;
+
+const char *column_names [] = {"VNID", "NextHop"};
+const char *table_name = "vxlan";
+
+#define if_printf(cond,...) \
+    if (cond) { \
+        printf(__VA_ARGS__); \
+    }
+
+static void
+add_row_to_json(int vnid, int nhid)
+{
+    json_object *row = json_object_new_object();
+    json_object_object_add(row, column_names[0],
+                           json_object_new_int(vnid));
+    json_object_object_add(row, column_names[1],
+                           json_object_new_int(nhid));
+    if (get_set) {
+        json_object_object_add(json_root, table_name, row);
+    } else if (dump_set) {
+        json_object_array_add(json_rows, row);
+    }
+}
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root, JSON_C_TO_STRING_PRETTY));
+    json_object_put(json_root);
+}
 
 static void
 vxlan_req_process(void *s_req)
 {
    vr_vxlan_req *req = (vr_vxlan_req *)s_req;
 
-   printf("%7d    %d\n", req->vxlanr_vnid,
-           req->vxlanr_nhid);
+   if_printf(!json_set, "%7d    %d\n",
+             req->vxlanr_vnid,
+             req->vxlanr_nhid);
 
+   
+   if (json_set) {
+       add_row_to_json(req->vxlanr_vnid, req->vxlanr_nhid);
+   }
    dump_marker = req->vxlanr_vnid;
    return;
 }
@@ -111,7 +151,9 @@ enum opt_vxlan_index {
     DELETE_OPT_INDEX,
     DUMP_OPT_INDEX,
     GET_OPT_INDEX,
+    JSON_OPT_INDEX,
     HELP_OPT_INDEX,
+    HELP_ADVANCED_OPT_INDEX,
     NEXTHOP_OPT_INDEX,
     SOCK_DIR_OPT_INDEX,
     MAX_OPT_INDEX
@@ -123,7 +165,9 @@ static struct option long_options[] = {
     [DELETE_OPT_INDEX]      =       {"delete",  required_argument,  &delete_set,    1},
     [DUMP_OPT_INDEX]        =       {"dump",    no_argument,        &dump_set,      1},
     [GET_OPT_INDEX]         =       {"get",     required_argument,  &get_set,       1},
+    [JSON_OPT_INDEX]        =       {"json",    no_argument,        &json_set,      1},
     [HELP_OPT_INDEX]        =       {"help",    no_argument,        &help_set,      1},
+    [HELP_ADVANCED_OPT_INDEX] =     {"help-advanced", no_argument, &cmd_set,     1},
     [NEXTHOP_OPT_INDEX]     =       {"nh",      required_argument,  &nh_set,        1},
     [SOCK_DIR_OPT_INDEX]    =       {"sock-dir",required_argument,  &sock_dir_set,  1},
     [MAX_OPT_INDEX]         =       { NULL,     0,                  0,              0},
@@ -145,14 +189,17 @@ usage_internal()
 static void
 Usage(void)
 {
-    printf("Usage:  vxlan --dump\n");
-    printf("        vxlan --get <vnid>\n");
+    printf("Usage:  vxlan --dump [--json]\n");
+    printf("        vxlan --get <vnid> [--json]\n");
     printf("        vxlan --help\n");
+    printf("        vxlan --help-advanced\n");
     printf("\n");
     printf("--dump  Dumps the vxlan table\n");
     printf("--get   Dumps the entry corresponding to <vnid>\n");
     printf("--sock-dir <netlink sock dir>\n");
+    printf("--json  Formats data as a JSON\n");
     printf("--help  Prints this help message\n");
+    printf("--help-advanced  Prints the options that modify the vxlan table\n");
 
     exit(1);
 }
@@ -163,6 +210,7 @@ parse_long_opts(int opt_index, char *opt_arg)
     errno = 0;
     switch (opt_index) {
     case COMMAND_OPT_INDEX:
+    case HELP_ADVANCED_OPT_INDEX:
         usage_internal();
         break;
 
@@ -189,6 +237,9 @@ parse_long_opts(int opt_index, char *opt_arg)
         vxlan_vnid = strtoul(opt_arg, NULL, 0);
         if (errno)
             Usage();
+        break;
+
+    case JSON_OPT_INDEX:
         break;
 
     case HELP_OPT_INDEX:
@@ -239,7 +290,7 @@ int main(int argc, char *argv[])
 
     vxlan_fill_nl_callbacks();
 
-    while ((opt = getopt_long(argc, argv, "bcdgn:l:s:",
+    while ((opt = getopt_long(argc, argv, "bcdgjn:l:s:",
                     long_options, &option_index)) >= 0) {
             switch (opt) {
             case 'c':
@@ -264,6 +315,10 @@ int main(int argc, char *argv[])
 
                 vxlan_op = SANDESH_OP_GET;
                 get_set = 1;
+                break;
+
+            case 'j':
+                json_set = 1;
                 break;
 
             case 'b':
@@ -303,9 +358,23 @@ int main(int argc, char *argv[])
 
     if ((vxlan_op == SANDESH_OP_DUMP) ||
             (vxlan_op == SANDESH_OP_GET)) {
-        printf("VXLAN Table\n\n");
-        printf(" VNID    NextHop\n");
-        printf("----------------\n");
+	    if_printf(!json_set, "VXLAN Table\n\n");
+    	if_printf(!json_set, " %s    %s\n", column_names[0], column_names[1]);
+	    if_printf(!json_set, "----------------\n"); 
+    }
+
+    if (json_set) {
+
+        json_root = json_object_new_object();
+        if (dump_set) {
+            json_rows =  json_object_new_array();
+            json_object_object_add(json_root, table_name, json_rows);
+        }
+
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
     }
 
     if (sock_dir_set) {

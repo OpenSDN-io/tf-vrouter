@@ -28,6 +28,8 @@
 #include <net/ethernet.h>
 #endif
 
+#include <json-c/json.h>
+
 #include "vr_types.h"
 #include "vr_packet.h"
 #include "vr_nexthop.h"
@@ -54,6 +56,14 @@ static bool cmd_macip_learnt_set = false;
 static int cmd_set, dump_set, get_set, monitor_set;
 static int family_set, help_set, vrf_set, sock_dir_set;
 static int cust_flags;
+static int json_set = 0;
+
+static json_object *json_root = NULL;
+static json_object *json_rows = NULL;
+const char *table_name = "rt";
+
+#define if_printf(cond, ...) \
+    ((cond) ? printf(__VA_ARGS__) : 0)
 
 static int cmd_prefix_set;
 static int cmd_dst_mac_set;
@@ -107,6 +117,45 @@ struct vr_util_flags bridge_flags[] = {
     {VR_BE_EVPN_CONTROL_PROCESSING_FLAG, "Ec",    "EvpnControlProcessing" },
 };
 
+/*
+ * inet/inet6 route flags are VR_RT_* (inet_flags), bridge route flags are
+ * VR_BE_* (bridge_flags): each route is checked only against its own set
+ */
+
+#define RT_ARRAY_SIZE(a)    (sizeof(a) / sizeof((a)[0]))
+
+/* Appends the symbols of the set flags to buf */
+static void
+rt_flags_string(struct vr_util_flags *rt_flags, unsigned int count,
+        unsigned int flags, char *buf, size_t size)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        if ((flags & rt_flags[i].vuf_flag) &&
+                (strlen(buf) + strlen(rt_flags[i].vuf_flag_symbol) < size))
+            strcat(buf, rt_flags[i].vuf_flag_symbol);
+    }
+
+    return;
+}
+
+/* JSON counterpart of rt_flags_string(): appends the symbols to json_arr */
+static void
+rt_flags_json(struct vr_util_flags *rt_flags, unsigned int count,
+        unsigned int flags, json_object *json_arr)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        if (flags & rt_flags[i].vuf_flag)
+            json_object_array_add(json_arr,
+                    json_object_new_string(rt_flags[i].vuf_flag_symbol));
+    }
+
+    return;
+}
+
 static void
 dump_legend(int family)
 {
@@ -129,15 +178,15 @@ dump_legend(int family)
         return;
     }
 
-    printf("Flags: ");
+    if_printf(!json_set, "Flags: ");
     for (i = 0; i < array_size; i++) {
-        printf("%s=%s", rt_flags[i].vuf_flag_symbol,
+        if_printf(!json_set, "%s=%s", rt_flags[i].vuf_flag_symbol,
                 rt_flags[i].vuf_flag_string);
         if (i != (array_size - 1))
-            printf(", ");
+            if_printf(!json_set, ", ");
     }
 
-    printf("\n");
+    if_printf(!json_set, "\n");
     return;
 }
 
@@ -163,46 +212,34 @@ vr_bridge_print_route(uint8_t *mac, unsigned int index,
     char flag_string[32];
 
     memset(flag_string, 0, sizeof(flag_string));
-    if (flags & VR_BE_LABEL_VALID_FLAG)
-        strcat(flag_string, "L");
-    if (flags & VR_BE_FLOOD_DHCP_FLAG)
-        strcat(flag_string, "Df");
-    if (flags & VR_BE_MAC_MOVED_FLAG)
-        strcat(flag_string, "Mm");
-    if (flags & VR_BE_L2_CONTROL_DATA_FLAG)
-        strcat(flag_string, "L2c");
-    if (flags & VR_BE_MAC_NEW_FLAG)
-        strcat(flag_string, "N");
-    if (flags & VR_BE_EVPN_CONTROL_PROCESSING_FLAG)
-        strcat(flag_string, "Ec");
-    if (flags & VR_RT_MAC_IP_LEARNT_FLAG)
-        strcat(flag_string, "Ml");
+    rt_flags_string(bridge_flags, RT_ARRAY_SIZE(bridge_flags), flags,
+            flag_string, sizeof(flag_string));
 
-    ret = printf("%-9d", index);
+    ret = if_printf(!json_set, "%-9d", index);
     for (i = ret; i < 12; i++)
-        printf(" ");
+        if_printf(!json_set, " ");
 
-    ret = printf("%s", ether_ntoa((struct ether_addr *)(mac)));
+    ret = if_printf(!json_set, "%s", ether_ntoa((struct ether_addr *)(mac)));
     for (i = ret; i < 20; i++)
-        printf(" ");
+        if_printf(!json_set, " ");
 
-    ret = printf(" %9s", flag_string);
+    ret = if_printf(!json_set, " %9s", flag_string);
 
     for (i = 0; i < 11; i++)
-        printf(" ");
+        if_printf(!json_set, " ");
 
     if (flags & VR_BE_LABEL_VALID_FLAG)
-        ret = printf(" %9d", label);
+        ret = if_printf(!json_set, " %9d", label);
     else
-        ret = printf(" %9c", '-');
+        ret = if_printf(!json_set, " %9c", '-');
 
     for (i = 0; i < 6; i++)
-        printf(" ");
-    printf("%7d", nh_id);
+        if_printf(!json_set, " ");
+    if_printf(!json_set, "%7d", nh_id);
 
     for (i = 0; i < 4; i++)
-        printf(" ");
-    printf("%12" PRIu64 "\n", packets);
+        if_printf(!json_set, " ");
+    if_printf(!json_set, "%12" PRIu64 "\n", packets);
 
     return;
 }
@@ -211,55 +248,243 @@ static void
 vr_print_route_json(vr_route_req *rt)
 {
     char addr[INET6_ADDRSTRLEN];
+    const char *operation, *family;
+    json_object *json_rt, *json_flags;
 
-    printf("{");
-    printf("\"operation\":");
     if (rt->h_op == SANDESH_OP_ADD)
-        printf("\"add\"");
+        operation = "add";
     else if (rt->h_op == SANDESH_OP_DEL)
-        printf("\"delete\"");
+        operation = "delete";
     else
-        printf("\"unknown\"");
+        operation = "unknown";
 
-    printf(",\"family\":");
     if (rt->rtr_family == AF_INET)
-        printf("\"AF_INET\"");
+        family = "AF_INET";
     else if (rt->rtr_family == AF_INET6)
-        printf("\"AF_INET6\"");
+        family = "AF_INET6";
     else if (rt->rtr_family == AF_BRIDGE)
-        printf("\"AF_BRIDGE\"");
+        family = "AF_BRIDGE";
     else
-        printf("\"unknown\"");
+        family = "unknown";
+
+    json_rt = json_object_new_object();
+    json_object_object_add(json_rt, "operation", json_object_new_string(operation));
+    json_object_object_add(json_rt, "family", json_object_new_string(family));
 
     if ((rt->rtr_family == AF_INET) ||
         (rt->rtr_family == AF_INET6)) {
-        printf(",\"vrf_id\":%d", rt->rtr_vrf_id);
+        json_object_object_add(json_rt, "vrf_id",
+                json_object_new_int(rt->rtr_vrf_id));
 
         if (rt->rtr_prefix_size) {
             inet_ntop(rt->rtr_family, rt->rtr_prefix, addr, sizeof(addr));
-            printf(",\"prefix\":%d", rt->rtr_prefix_len);
-            printf(",\"address\":\"%s\"", addr);
-            printf(",\"nh_id\":%d", rt->rtr_nh_id);
+            json_object_object_add(json_rt, "prefix",
+                    json_object_new_int(rt->rtr_prefix_len));
+            json_object_object_add(json_rt, "address",
+                    json_object_new_string(addr));
+            json_object_object_add(json_rt, "nh_id",
+                    json_object_new_int(rt->rtr_nh_id));
         }
 
-        printf(",\"flags\":{\"label_valid\":%s, \"arp_proxy\":%s, \"arp_trap\":%s,"
-                "\"arp_flood\":%s, \"macip_learnt\":%s}",
-            rt->rtr_label_flags & VR_RT_LABEL_VALID_FLAG ? "true" : "false",
-            rt->rtr_label_flags & VR_RT_ARP_PROXY_FLAG ? "true" : "false",
-            rt->rtr_label_flags & VR_RT_ARP_TRAP_FLAG ? "true" : "false",
-            rt->rtr_label_flags & VR_RT_ARP_FLOOD_FLAG ? "true" : "false",
-            rt->rtr_label_flags & VR_RT_MAC_IP_LEARNT_FLAG ? "true" : "false");
+        json_flags = json_object_new_object();
+        json_object_object_add(json_flags, "label_valid", json_object_new_boolean(
+                    !!(rt->rtr_label_flags & VR_RT_LABEL_VALID_FLAG)));
+        json_object_object_add(json_flags, "arp_proxy", json_object_new_boolean(
+                    !!(rt->rtr_label_flags & VR_RT_ARP_PROXY_FLAG)));
+        json_object_object_add(json_flags, "arp_trap", json_object_new_boolean(
+                    !!(rt->rtr_label_flags & VR_RT_ARP_TRAP_FLAG)));
+        json_object_object_add(json_flags, "arp_flood", json_object_new_boolean(
+                    !!(rt->rtr_label_flags & VR_RT_ARP_FLOOD_FLAG)));
+        json_object_object_add(json_flags, "macip_learnt", json_object_new_boolean(
+                    !!(rt->rtr_label_flags & VR_RT_MAC_IP_LEARNT_FLAG)));
+        json_object_object_add(json_rt, "flags", json_flags);
 
         if (rt->rtr_label_flags & VR_RT_LABEL_VALID_FLAG)
-            printf(",\"label\":%d", rt->rtr_label);
+            json_object_object_add(json_rt, "label",
+                    json_object_new_int(rt->rtr_label));
 
         if (rt->rtr_mac_size) {
-            printf(",\"mac_address\":\"%s\"", ether_ntoa((struct ether_addr *)(rt->rtr_mac)));
-            printf(",\"mac_index\":%d", rt->rtr_index);
+            json_object_object_add(json_rt, "mac_address", json_object_new_string(
+                        ether_ntoa((struct ether_addr *)(rt->rtr_mac))));
+            json_object_object_add(json_rt, "mac_index",
+                    json_object_new_int(rt->rtr_index));
         }
     }
-    printf("}\n");
+
+    /* One message per line */
+    printf("%s\n", json_object_to_json_string_ext(json_rt,
+                JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_rt);
     fflush(stdout);
+}
+
+static void
+flush_json(void)
+{
+    printf("\n\n%s\n\n",
+            json_object_to_json_string_ext(json_root,
+                JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(json_root);
+}
+
+static void
+add_route_to_json(json_object *json_rt)
+{
+    if (cmd_op == SANDESH_OP_GET) {
+        json_object_object_add(json_root, table_name, json_rt);
+    } else if (cmd_op == SANDESH_OP_DUMP) {
+        json_object_array_add(json_rows, json_rt);
+    }
+}
+
+/*
+ * JSON counterpart of vr_print_rtable_header() and of the "Match ..." line
+ * printed by validate_options() for --get. Must not print anything.
+ */
+static void
+vr_rtable_header_json(void)
+{
+    char addr[INET6_ADDRSTRLEN], match[INET6_ADDRSTRLEN + 8];
+    const char *family;
+
+    switch (cmd_family_id) {
+    case AF_INET:
+        family = "inet4";
+        break;
+    case AF_INET6:
+        family = "inet6";
+        break;
+    case AF_BRIDGE:
+        family = "bridge";
+        break;
+    default:
+        return;
+    }
+
+    json_object_object_add(json_root, "Family", json_object_new_string(family));
+    json_object_object_add(json_root, "VRF", json_object_new_int(cmd_vrf_id));
+
+    if (cmd_op != SANDESH_OP_GET) {
+        json_object_object_add(json_root, "Match", NULL);
+    } else if (cmd_family_id == AF_BRIDGE) {
+        json_object_object_add(json_root, "Match", json_object_new_string(
+                    ether_ntoa((const struct ether_addr *)cmd_dst_mac)));
+    } else {
+        snprintf(match, sizeof(match), "%s/%u",
+                inet_ntop(cmd_family_id, &cmd_prefix, addr, sizeof(addr)),
+                cmd_plen);
+        json_object_object_add(json_root, "Match", json_object_new_string(match));
+    }
+
+    if (cmd_op == SANDESH_OP_DUMP) {
+        json_rows = json_object_new_array();
+        json_object_object_add(json_root, table_name, json_rows);
+    }
+
+    return;
+}
+
+/* JSON counterpart of vr_bridge_print_route() */
+static void
+vr_bridge_route_json(uint8_t *mac, unsigned int index,
+        unsigned int flags, unsigned int label,
+        unsigned int nh_id, uint64_t packets)
+{
+    json_object *json_rt, *json_flags;
+
+    json_flags = json_object_new_array();
+    rt_flags_json(bridge_flags, RT_ARRAY_SIZE(bridge_flags), flags, json_flags);
+
+    json_rt = json_object_new_object();
+    json_object_object_add(json_rt, "Index", json_object_new_int(index));
+    json_object_object_add(json_rt, "DestMac",
+            json_object_new_string(ether_ntoa((struct ether_addr *)(mac))));
+    json_object_object_add(json_rt, "Flags", json_flags);
+    json_object_object_add(json_rt, "Label/VNID",
+            (flags & VR_BE_LABEL_VALID_FLAG) ? json_object_new_int(label) : NULL);
+    json_object_object_add(json_rt, "Nexthop", json_object_new_int(nh_id));
+    json_object_object_add(json_rt, "Stats", json_object_new_int64(packets));
+
+    add_route_to_json(json_rt);
+
+    return;
+}
+
+/* JSON counterpart of the inet/inet6 part of route_req_process() */
+static void
+vr_inet_route_json(vr_route_req *rt)
+{
+    char addr[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN + 8];
+    json_object *json_rt, *json_flags, *json_mac = NULL;
+
+    json_rt = json_object_new_object();
+
+    if (rt->rtr_prefix_size) {
+        if (cmd_op == SANDESH_OP_GET)
+            address_mask(rt->rtr_prefix, rt->rtr_prefix_len, rt->rtr_family);
+        inet_ntop(rt->rtr_family, rt->rtr_prefix, addr, sizeof(addr));
+        snprintf(dest, sizeof(dest), "%s/%d", addr, rt->rtr_prefix_len);
+        json_object_object_add(json_rt, "Destination", json_object_new_string(dest));
+    } else {
+        json_object_object_add(json_rt, "Destination", NULL);
+    }
+
+    json_object_object_add(json_rt, "PPL", json_object_new_int(rt->rtr_replace_plen));
+
+    json_flags = json_object_new_array();
+    rt_flags_json(inet_flags, RT_ARRAY_SIZE(inet_flags), rt->rtr_label_flags,
+            json_flags);
+    json_object_object_add(json_rt, "Flags", json_flags);
+
+    json_object_object_add(json_rt, "Label",
+            (rt->rtr_label_flags & VR_RT_LABEL_VALID_FLAG) ?
+            json_object_new_int(rt->rtr_label) : NULL);
+    json_object_object_add(json_rt, "Nexthop", json_object_new_int(rt->rtr_nh_id));
+
+    if (rt->rtr_mac_size) {
+        json_mac = json_object_new_object();
+        json_object_object_add(json_mac, "MAC",
+                json_object_new_string(ether_ntoa((struct ether_addr *)(rt->rtr_mac))));
+        json_object_object_add(json_mac, "Index", json_object_new_int(rt->rtr_index));
+    }
+    json_object_object_add(json_rt, "Stitched MAC(Index)", json_mac);
+
+    add_route_to_json(json_rt);
+
+    return;
+}
+
+/*
+ * Returns the valid bridge entry at index of the mapped bridge table,
+ * or NULL
+ */
+static struct vr_bridge_entry *
+vr_bridge_entry_get(unsigned int index)
+{
+    struct vr_bridge_entry *be;
+
+    if (!vr_bridge_table.bt_entries || (index == VR_BE_INVALID_INDEX) ||
+            (index >= vr_bridge_table.bt_num_entries))
+        return NULL;
+
+    be = &vr_bridge_table.bt_entries[index];
+    if (!(be->be_flags & VR_BE_VALID_FLAG))
+        return NULL;
+
+    return be;
+}
+
+/* Prints a bridge route from its vr_bridge_entry (--dump and --get) */
+static void
+vr_bridge_entry_print(unsigned int index, struct vr_bridge_entry *be)
+{
+    vr_bridge_print_route(be->be_key.be_mac, index, be->be_flags,
+            be->be_label, be->be_nh_id, be->be_packets);
+    if (json_set)
+        vr_bridge_route_json(be->be_key.be_mac, index, be->be_flags,
+                be->be_label, be->be_nh_id, be->be_packets);
+
+    return;
 }
 
 static void
@@ -268,6 +493,7 @@ route_req_process(void *s_req)
     int ret = 0, i;
     char addr[INET6_ADDRSTRLEN];
     char flags[32];
+    struct vr_bridge_entry *be;
     vr_route_req *rt = (vr_route_req *)s_req;
 
     if (monitor) {
@@ -283,58 +509,65 @@ route_req_process(void *s_req)
             if (cmd_op == SANDESH_OP_GET)
                 address_mask(rt->rtr_prefix, rt->rtr_prefix_len, rt->rtr_family);
             inet_ntop(rt->rtr_family, rt->rtr_prefix, addr, sizeof(addr));
-            ret = printf("%s/%-2d", addr, rt->rtr_prefix_len);
+            ret = if_printf(!json_set, "%s/%-2d", addr, rt->rtr_prefix_len);
         }
         for (i = ret; i < 21; i++)
-            printf(" ");
+            if_printf(!json_set, " ");
 
-        printf("%4d", rt->rtr_replace_plen);
+        if_printf(!json_set, "%4d", rt->rtr_replace_plen);
 
         for (i = 0; i < 8; i++)
-            printf(" ");
+            if_printf(!json_set, " ");
 
         memset(flags, 0, sizeof(flags));
-        if (rt->rtr_label_flags & VR_RT_LABEL_VALID_FLAG)
-            strcat(flags, "L");
-        if (rt->rtr_label_flags & VR_RT_ARP_PROXY_FLAG)
-            strcat(flags, "P");
-        if (rt->rtr_label_flags & VR_RT_ARP_TRAP_FLAG)
-            strcat(flags, "T");
-        if (rt->rtr_label_flags & VR_RT_ARP_FLOOD_FLAG)
-            strcat(flags, "F");
-        if (rt->rtr_label_flags & VR_RT_MAC_IP_LEARNT_FLAG)
-            strcat(flags, "Ml");
+        rt_flags_string(inet_flags, RT_ARRAY_SIZE(inet_flags),
+                rt->rtr_label_flags, flags, sizeof(flags));
 
-        printf("%5s", flags);
+        if_printf(!json_set, "%5s", flags);
 
         for (i = 0; i < 6; i++)
-            printf(" ");
+            if_printf(!json_set, " ");
 
         if (rt->rtr_label_flags & VR_RT_LABEL_VALID_FLAG)
-            printf("%5d", rt->rtr_label);
+            if_printf(!json_set, "%5d", rt->rtr_label);
         else
-            printf("%5c", '-');
+            if_printf(!json_set, "%5c", '-');
 
         for (i = 0; i < 8; i++)
-            printf(" ");
+            if_printf(!json_set, " ");
 
-        printf("%7d", rt->rtr_nh_id);
+        if_printf(!json_set, "%7d", rt->rtr_nh_id);
 
         for (i = 0; i < 8; i++)
-            printf(" ");
+            if_printf(!json_set, " ");
 
         if (rt->rtr_mac_size) {
-            printf("%s(%d)", ether_ntoa((struct ether_addr *)(rt->rtr_mac)),
+            if_printf(!json_set, "%s(%d)", ether_ntoa((struct ether_addr *)(rt->rtr_mac)),
                     rt->rtr_index);
         } else {
-            printf("-");
+            if_printf(!json_set, "-");
         }
 
-        printf("\n");
+        if_printf(!json_set, "\n");
+        if (json_set)
+            vr_inet_route_json(rt);
     } else {
         memcpy(rt_marker, rt->rtr_mac, VR_ETHER_ALEN);
-        vr_bridge_print_route(rt->rtr_mac, rt->rtr_index,
-                rt->rtr_label_flags, rt->rtr_label, rt->rtr_nh_id, 0);
+        /*
+         * The reply gives the index of the route in the bridge table: print
+         * the route from its vr_bridge_entry, as --dump does. If there is no
+         * such entry, print the reply itself (without packets count).
+         */
+        be = vr_bridge_entry_get(rt->rtr_index);
+        if (be) {
+            vr_bridge_entry_print(rt->rtr_index, be);
+        } else {
+            vr_bridge_print_route(rt->rtr_mac, rt->rtr_index,
+                    rt->rtr_label_flags, rt->rtr_label, rt->rtr_nh_id, 0);
+            if (json_set)
+                vr_bridge_route_json(rt->rtr_mac, rt->rtr_index,
+                        rt->rtr_label_flags, rt->rtr_label, rt->rtr_nh_id, 0);
+        }
     }
 
     return;
@@ -373,16 +606,16 @@ vr_print_rtable_header(unsigned int family, unsigned int vrf)
     switch (family) {
     case AF_INET:
     case AF_INET6:
-        printf("vRouter inet%c routing table %d/%d/unicast\n",
+        if_printf(!json_set, "vRouter inet%c routing table %d/%d/unicast\n",
                    (family == AF_INET) ? '4' : '6',
                     0, cmd_vrf_id);
-        printf("Destination           PPL        Flags        Label         "
+        if_printf(!json_set, "Destination           PPL        Flags        Label         "
                 "Nexthop    Stitched MAC(Index)\n");
         break;
 
     case AF_BRIDGE:
-        printf("vRouter bridge table %d/%d\n", 0, cmd_vrf_id);
-        printf("Index       DestMac                  Flags           "
+        if_printf(!json_set, "vRouter bridge table %d/%d\n", 0, cmd_vrf_id);
+        if_printf(!json_set, "Index       DestMac                  Flags           "
                 "Label/VNID      Nexthop           Stats\n");
         break;
 
@@ -404,8 +637,7 @@ vr_bridge_table_dump(unsigned int vrf)
         if (!(be->be_flags & VR_BE_VALID_FLAG) ||
                 (be->be_key.be_vrf_id != vrf))
             continue;
-        vr_bridge_print_route(be->be_key.be_mac, i, be->be_flags,
-                be->be_label, be->be_nh_id, be->be_packets);
+        vr_bridge_entry_print(i, be);
     }
 
     return;
@@ -422,6 +654,8 @@ vr_route_op(struct nl_client *cl)
 
     if (cmd_op == SANDESH_OP_DUMP || cmd_op == SANDESH_OP_GET) {
         vr_print_rtable_header(cmd_family_id, cmd_vrf_id);
+        if (json_set)
+            vr_rtable_header_json();
     }
 
     if (cmd_proxy_set)
@@ -578,6 +812,12 @@ validate_options(void)
     char addr[INET6_ADDRSTRLEN];
     struct ether_addr *eth;
 
+    /* --json is valid only with --dump and --get */
+    if (json_set) {
+        if (monitor || ((cmd_op != SANDESH_OP_DUMP) && (cmd_op != SANDESH_OP_GET)))
+            goto usage;
+    }
+
     if (monitor)
         return;
 
@@ -650,7 +890,7 @@ validate_options(void)
 
             cmd_plen = strtoul(cmd_plen_string, NULL, 0);
             address_mask(cmd_prefix, cmd_plen, cmd_family_id);
-            printf("Match %s/%u in vRouter inet%c table %u/%u/unicast\n\n",
+            if_printf(!json_set, "Match %s/%u in vRouter inet%c table %u/%u/unicast\n\n",
                     inet_ntop(cmd_family_id, &cmd_prefix, addr, sizeof(addr)),
                     cmd_plen, (cmd_family_id == AF_INET) ? '4' : '6',
                     0, cmd_vrf_id);
@@ -665,7 +905,7 @@ validate_options(void)
             }
 
             memcpy(cmd_dst_mac, eth, sizeof(cmd_dst_mac));
-            printf("Match %s in vRouter bridge table %u/%u/unicast\n\n",
+            if_printf(!json_set, "Match %s in vRouter bridge table %u/%u/unicast\n\n",
                     ether_ntoa((const struct ether_addr *)cmd_dst_mac),
                     0, cmd_vrf_id);
             break;
@@ -701,7 +941,9 @@ enum opt_flow_index {
     GET_OPT_INDEX,
     VRF_OPT_INDEX,
     HELP_OPT_INDEX,
+    HELP_ADVANCED_OPT_INDEX,
     SOCK_DIR_OPT_INDEX,
+    JSON_OPT_INDEX,
     MAX_OPT_INDEX,
 };
 
@@ -713,24 +955,29 @@ static struct option long_options[] = {
     [GET_OPT_INDEX]           = {"get",     required_argument, &get_set,     1},
     [VRF_OPT_INDEX]           = {"vrf",     required_argument, &vrf_set,     1},
     [HELP_OPT_INDEX]          = {"help",    no_argument,       &help_set,    1},
+    [HELP_ADVANCED_OPT_INDEX] = {"help-advanced", no_argument, &cmd_set,   1},
     [SOCK_DIR_OPT_INDEX]      = {"sock-dir", required_argument, &sock_dir_set, 1},
+    [JSON_OPT_INDEX]          = {"json",    no_argument,       &json_set,    1},
     [MAX_OPT_INDEX]           = { NULL,     0,                 0,            0},
 };
 
 static void
 Usage(void)
 {
-    printf("Usage:    rt --dump <vrf_id> [--family <inet|inet6|bridge>]>\n");
-    printf("          rt --get <address/plen> --vrf <id> [--family <inet|inet6>]\n");
+    printf("Usage:    rt --dump <vrf_id> [--family <inet|inet6|bridge>]> [--json]\n");
+    printf("          rt --get <address/plen> --vrf <id> [--family <inet|inet6>] [--json]\n");
     printf("          rt --monitor\n");
     printf("          rt --help\n");
+    printf("          rt --help-advanced\n");
     printf("\n");
     printf("--dump    Dumps the routing table corresponding to vrf_id\n");
     printf("--family  Optional family specification to --dump command\n");
     printf("          Specification should be one of \"inet\" or \"bridge\"\n");
     printf("--monitor Watch for netlink broadcasted messages\n");
     printf("--sock-dir <netlink sock dir>\n");
+    printf("--json    Formats the output as a JSON\n");
     printf("--help    Prints this help message\n");
+    printf("--help-advanced  Prints the options that modify routes\n");
 
     exit(1);
 }
@@ -743,6 +990,7 @@ parse_long_opts(int opt_flow_index, char *opt_arg)
 
     switch (opt_flow_index) {
     case COMMAND_OPT_INDEX:
+    case HELP_ADVANCED_OPT_INDEX:
         usage_internal();
         break;
 
@@ -783,6 +1031,9 @@ parse_long_opts(int opt_flow_index, char *opt_arg)
         vr_socket_dir = opt_arg;
         break;
 
+    case JSON_OPT_INDEX:
+        break;
+
     case HELP_OPT_INDEX:
     default:
         Usage();
@@ -805,7 +1056,7 @@ main(int argc, char *argv[])
     cmd_label = -1;
     cmd_family_id = AF_INET;
 
-    while ((opt = getopt_long(argc, argv, "TcdbmPM:n:p:l:v:t:s:e:f:u:r:Fx:",
+    while ((opt = getopt_long(argc, argv, "TcdbjmPM:n:p:l:v:t:s:e:f:u:r:Fx:",
                     long_options, &option_index)) >= 0) {
             switch (opt) {
             case 'c':
@@ -827,6 +1078,10 @@ main(int argc, char *argv[])
                     usage_internal();
                 }
                 cmd_op = SANDESH_OP_DUMP;
+                break;
+
+            case 'j':
+                json_set = 1;
                 break;
 
             case 'v':
@@ -920,6 +1175,14 @@ main(int argc, char *argv[])
     }
 
     validate_options();
+
+    if (json_set) {
+        json_root = json_object_new_object();
+
+        if (atexit(flush_json)) {
+            printf ("Failed to set JSON flush function\n");
+        }
+    }
 
     if (sock_dir_set) {
         set_platform_vtest();
